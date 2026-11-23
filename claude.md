@@ -213,6 +213,57 @@ A teacher runs a live class for **1 to 3 picked students** (hard cap in code, ne
 | `LiveClass` | Id, SchoolId, LessonId, ClassroomId, SubjectId, TeacherId, Title, Status (Scheduled\|Live\|Ended\|Cancelled), DurationMinutes (<=40), MaxStudents (3), BoardSessionId, RoomName (`lc-{id}`), CreatedAt, StartedAt, EndsAt, EndedAt, EndReason (TeacherEnded\|TimeUp\|Cancelled\|Expired), Warned5, Warned2, IsActive |
 | `LiveClassStudent` | Id, LiveClassId, StudentId, SchoolId, FirstJoinedAt, LastLeftAt, JoinCount, CanSpeak. Unique (LiveClassId, StudentId) |
 
+### Report Cards (phases one and two built; AI drafts, annual summary and the public verification code/QR still to come)
+
+A term report card per student. A subject's score is built from **items** (a Quiz by code, an Assessment by id, or a Manual entry); one item may be the **exam**. Every item scores 0-100 (`FinalScorePercent`, star marks per difficulty are already applied when a quiz/assessment is created). Rules (the arithmetic is the pure `ReportScoring` class, unit-checked):
+- **Weights**: an item has a fixed % of the CA, or shares what is left equally. Fixed weights may not exceed 100% (and must total 100% when no item shares).
+- **Attempt rule per item**: `First` (the official/first attempt), `Highest` or `Latest`. Only submitted attempts count; `PartiallyGraded` counts but is flagged (`pendingGrading`).
+- **Missed item, one rule per subject** (`ReportSubjectConfig.MissedRule`): `Skip` (default: fixed items keep their weight, shared items re-divide what is left; if no shared item is left the fixed ones are rescaled to 100) or `Zero`. An exam that was missed is skipped (total = CA scaled to 100) or counted as 0 by the same rule.
+- **Marks**: CA and exam marks split from `ReportCardSettings` (default 40/60, must total 100); total, then grade by the school's `ReportGradeBand` (admin-editable; default A 70, B 60, C 50, D 45, E 40, F 0; only the lowest score of each grade is stored by the admin, the top is derived).
+- **Overrides**: a manual score on an Auto item is an `Override` that survives regenerate; `Generate` rewrites only `Auto` entries and refuses once any card for the class/term is Approved/Published.
+- **Class build** (`POST /api/report-card/build`): a Hangfire job (`ReportCardBuildJob`, queue `default` - the server only listens to critical/default/low) tracked in `ReportJob`; one live job per class+term (a Queued/Running job older than 30 min is ignored). Creates/refreshes each student's `ReportCard`: average of the subject totals, class position (ties share, 1,2,2,4), attendance from closed class-register sessions in the term dates. Approved/Published cards are left alone. Position is shown only when the class teacher switches `ShowPosition` on.
+- **Permissions**: settings edit = SuperAdministrator or Administrator with `AdminPermission.ManageReportCards` (512, not in FullAdmin). Subject endpoints = HeadTeacher/Administrators, a SubjectTeacher assigned to the subject (`TeacherSubject`), or a ClassTeacher of the class. Card endpoints = HeadTeacher/Administrators or the ClassTeacher of that class. Behaviour ratings are 1..`RatingMax` (default 5) with an optional comment; the default behaviour list is in `ReportCardService.DefaultBehaviourItems`.
+- **Workflow**: `Draft` -> (class teacher `submit`, needs the remark, generated results and no subject waiting for manual grading) `PendingApproval` -> (`approve`: HeadTeacher, SuperAdministrator, or an Administrator with `ManageReportCards`; optional head remark; the card is frozen into `ReportCard.SnapshotJson`) `Approved` -> (`publish` per class+term, same approvers) `Published`. `reject` (reason required) returns a PendingApproval card to Draft with `ReviewNote`. An approver can never change a score. While PendingApproval/Approved/Published the card cannot be edited, scores cannot be regenerated or typed, and the build skips it.
+- **Frozen data** (`GET cards/{id}/print`, `GET class-print`) is the snapshot (school name/logo/address, template key/options, subjects, behaviour, remarks, grade bands); position is nulled unless `ShowPosition` is on. Student: own **Published** cards only (`GET mine`, `.../print`); Parent: linked children's Published cards only (`GET children/{studentId}/cards`, via `StudentParent`); other access returns 404 (not 403) so ids do not leak. Staff print needs the class level (head teacher/admin/that class's class teacher). `class-print` is paged (default 10, max 20).
+- **Frontend errors**: `POST client-error` writes a Serilog error (properties `Source=ReportCardFrontend`, `Step`, `TemplateKey`, `CardId`, `Device`) to ApplicationLogs; capped at 20 per user per hour; never send scores or names.
+- PDFs are built on the **frontend** (print CSS, black-and-white safe); the backend only supplies data. Errors are logged with Serilog (ApplicationLogs) and job failures are saved in `ReportJob.Error`.
+
+| Table | Key Columns |
+|-------|-------------|
+| `ReportCardSettings` | SchoolId (unique), CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions |
+| `ReportGradeBand` / `ReportBehaviourItem` | SchoolId, Grade/MinScore/MaxScore/Meaning, SortOrder / Name, SortOrder, IsActive (defaults live in code until a school saves its own) |
+| `ReportScoreItem` | ClassroomId, SubjectId, TermId, ItemType (Quiz\|Assessment\|Manual), SourceId, Name, FixedWeight, IsExam, AttemptRule |
+| `ReportSubjectConfig` | ClassroomId, SubjectId, TermId (unique), MissedRule (Skip\|Zero) |
+| `ReportScoreEntry` | ItemId, StudentId (unique), ScorePercent, AutoPercent, Source (Auto\|Manual\|Override), Taken, PendingGrading |
+| `ReportSubjectResult` | ClassroomId, SubjectId, TermId, StudentId (unique), CaPercent, ExamPercent, CaMarks, ExamMarks, TotalMarks, Grade, ExamMissed, HasPending |
+| `ReportCard` | ClassroomId, StudentId, TermId (unique per student+term), Status (Draft; Approved/Published later), ShowPosition, ClassPosition, ClassSize, AverageScore, AttendancePresent/Total, ClassTeacherRemark, HeadTeacherRemark, SnapshotJson |
+| `ReportCardBehaviour` | CardId, ItemName (unique), Rating, Comment |
+| `ReportJob` | ClassroomId, TermId, JobType, Status (Queued\|Running\|Done\|Failed), Total, Done, Error |
+
+| Method | Route | Auth | Description |
+|--------|-------|------|-------------|
+| GET / PUT | `/api/report-card/settings` | staff / Administrator (ManageReportCards) or SuperAdmin | CA/exam split, grade bands, behaviour items, template key/options |
+| GET | `/api/report-card/subjects/candidates` | staff | `?classroomId&subjectId&termId` - quizzes and assessments to pick from (in-term first) |
+| GET / PUT | `/api/report-card/subjects/items` | staff | Saved items with effective weights / replace items + `missedRule` |
+| GET | `/api/report-card/subjects/preview` | staff | Computes scores without saving |
+| POST | `/api/report-card/subjects/generate` | staff | Computes and saves entries + subject results |
+| GET | `/api/report-card/subjects/sheet` | staff | Last saved results and entries |
+| PUT | `/api/report-card/subjects/score` | staff | `{ itemId, studentId, scorePercent? }` manual score / override; null clears |
+| POST | `/api/report-card/build` | class level | `{ classroomId, termId }` queue the class build, returns a job |
+| GET | `/api/report-card/jobs/{jobId}` | staff | Build progress |
+| GET | `/api/report-card/cards` | class level | `?classroomId&termId` students with card status, average, position |
+| GET / PUT | `/api/report-card/cards/{cardId}` | class level | Full card / `{ classTeacherRemark?, behaviour:[{itemName, rating?, comment?}] }` (Draft only) |
+| PUT | `/api/report-card/classes/{classroomId}/terms/{termId}/show-position` | class level | `{ show }` |
+| POST | `/api/report-card/cards/{cardId}/submit` | class level | Draft -> PendingApproval |
+| POST | `/api/report-card/cards/{cardId}/approve` | HeadTeacher / Administrator (ManageReportCards) / SuperAdmin | `{ headTeacherRemark? }` freezes the card |
+| POST | `/api/report-card/cards/{cardId}/reject` | same | `{ reason }` back to Draft with a note |
+| POST | `/api/report-card/classes/{classroomId}/terms/{termId}/publish` | same | Approved -> Published for the class and term |
+| GET | `/api/report-card/cards/{cardId}/print` | Student / Parent / class level | The frozen card for printing |
+| GET | `/api/report-card/class-print` | class level | `?classroomId&termId&page&pageSize` frozen cards, paged |
+| GET | `/api/report-card/mine` | Student | Own published cards |
+| GET | `/api/report-card/children/{studentId}/cards` | Parent | A linked child's published cards |
+| POST | `/api/report-card/client-error` | any signed-in role | `{ cardId?, templateKey?, step?, message, device? }` |
+
 ### Lesson Planning
 
 | Table | Key Columns |
@@ -481,6 +532,8 @@ A teacher runs a live class for **1 to 3 picked students** (hard cap in code, ne
 | GET | `/api/live-class/{id}` | owner teacher or picked student | One class with its students (404 for anyone else) |
 
 **Board hub `/hubs/live-board`** (SignalR, JWT in `?access_token=`). Invoke: `JoinClass(liveClassId)` → snapshot `{ currentBoard, boards[], strokes[], seq, secondsRemaining }` (`strokes[]` = every stroke on **every** board in drawing order, each tagged with its board number in `currentBoard`, so a late joiner rebuilds all boards at once); teacher only: `SendStroke(liveClassId, stroke)`, `RemoveStroke(liveClassId, strokeId)`, `ClearBoard(liveClassId)`, `SwitchBoard(liveClassId, boardIndex 1..200)`. Server → clients: `Stroke`, `StrokeRemoved`, `BoardCleared`, `BoardChanged`, `Presence {userId, role, joined}`, `Warning {minutesLeft}`, `SpeakChanged {studentId, canSpeak}`, `ClassEnded {reason}`. Limits: 5000 points/stroke, 20000 strokes/board.
+
+**Raised hands** (same hub): student `RaiseHand(liveClassId)` / `LowerHand(liveClassId)`, teacher `LowerStudentHand(liveClassId, studentId)`. The server keeps an ordered queue per class (in memory, idempotent raise) and sends the whole queue to the class group as `HandQueueChanged { queue: [{ studentId, studentName }] }` after every change, including a student leaving (only when their last connection drops). `JoinClass` also returns `handQueue`. The queue vanishes with the room when the class ends.
 
 **Private student boards** (same hub): each picked student has their own board (created when they first join), separate from the teacher's. Student: `SendMyStroke(liveClassId, stroke)`, `RemoveMyStroke(liveClassId, strokeId)`, `ClearMyBoard(liveClassId)`, `SwitchMyBoard(liveClassId, boardIndex)`. Teacher: `GetStudentBoard(liveClassId, studentId)`, `SendStudentBoardStroke(liveClassId, studentId, stroke)`, `RemoveStudentBoardStroke(...)`, `ClearStudentBoard(...)`, and `ShareStudentBoard(liveClassId, studentId?)` (null stops sharing; one shared board at a time, view only). Visibility is enforced on the server: a student board's events and snapshots go only to the teacher, the owner, and — while shared — the rest of the class; other students get "You can't view that board". Events (all carry `studentId`): `StudentStroke`, `StudentStrokeRemoved`, `StudentBoardCleared`, `StudentBoardChanged`, `BoardShared {studentId|null, snapshot}`. The teacher can always write on a student's board (strokes carry `author`). `JoinClass` also returns `sharedStudentId`, a student's `myBoard`, and for the teacher `studentBoards[]`. Student boards live in memory only — not saved to the replay. Messages over 256 KB (`MaximumReceiveMessageSize`) disconnect the sender; the clients should still split very long strokes.
 

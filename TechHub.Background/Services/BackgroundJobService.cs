@@ -135,6 +135,14 @@ namespace TechHub.BackgroundJobs.Services;
 		}
 
 		/// <summary>
+		/// Enqueue the build of one class's report cards for a term (the ReportJob row must already be committed).
+		/// </summary>
+		public string EnqueueReportCardBuild(Guid reportJobId)
+		{
+			return _backgroundJobClient.Enqueue<ReportCardBuildJob>(job => job.ExecuteAsync(reportJobId));
+		}
+
+		/// <summary>
 		/// Schedule the daily cleanup of old ApplicationLogs rows.
 		/// Runs at 3 AM every day. Uses the DI-based IRecurringJobManager.
 		/// </summary>
