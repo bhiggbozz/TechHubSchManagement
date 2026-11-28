@@ -37,13 +37,13 @@ namespace TechHub.Core.Configuration
 		/// <summary>Hard ceiling on students per class.</summary>
 		public const int AbsoluteMaxStudents = 3;
 
-		/// <summary>Hard ceiling on class length in minutes.</summary>
-		public const int AbsoluteMaxMinutes = 40;
+		/// <summary>Ceiling on class length in minutes. Configurable via LiveClass:AbsoluteMaxMinutes; defaults to 40.</summary>
+		public int AbsoluteMaxMinutes { get; set; } = 40;
 
 		/// <summary>Classes allowed to be live at the same time across the whole platform (protects the shared server).</summary>
 		public int MaxConcurrent { get; set; } = 30;
 
-		public int DurationMinutes { get; set; } = AbsoluteMaxMinutes;
+		public int DurationMinutes { get; set; } = 40;
 
 		/// <summary>When true a school must have the "live_class" feature switched on (POST /api/school-features).</summary>
 		public bool RequireSchoolFeature { get; set; } = true;
