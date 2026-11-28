@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
+using TechHub.Core.Constant;
 using TechHub.Core;
 using TechHub.Core.Model;
 using TechHub.Core.ViewModel.ReportCardModels;
@@ -15,9 +17,10 @@ namespace TechhubMS.Controllers
 	[ApiController]
 	[Route("api/report-card")]
 	[Authorize]
+	[ServiceFilter(typeof(ReportCardFeatureFilter))]
 	public class ReportCardController : ControllerBase
 	{
-		private const string Staff = "SubjectTeacher,HeadTeacher,ClassTeacher,Administrator,SuperAdministrator";
+		private const string Staff = "HeadTeacher,ClassTeacher,Administrator,SuperAdministrator";
 		private const string ClassLevel = "HeadTeacher,ClassTeacher,Administrator,SuperAdministrator";
 		private const string Approvers = "HeadTeacher,Administrator,SuperAdministrator";
 
@@ -193,12 +196,55 @@ namespace TechhubMS.Controllers
 		public async Task<IActionResult> ChildCards(Guid studentId)
 			=> Map(await _service.ChildCardsAsync(studentId, User.GetAuthenticatedUserClaims()));
 
+		/// <summary>Public QR-scan verification: no auth, no tenant header, no scores. Confirms a printed card is genuine or says it isn't, with the same generic message either way.</summary>
+		[HttpGet("verify/{cardId:guid}")]
+		[AllowAnonymous]
+		[SkipReportCardFeatureCheck]
+		public async Task<IActionResult> Verify(Guid cardId, [FromQuery] string? token)
+			=> Map(await _service.VerifyCardAsync(cardId, token));
+
 		/// <summary>The frontend reports a failed load/render/print here; it is saved to the application log. Capped at 20 per user per hour. Never send scores or names.</summary>
 		[HttpPost("client-error")]
+		[SkipReportCardFeatureCheck]
 		[Authorize(Roles = "Student,Parent," + Staff)]
 		public async Task<IActionResult> ClientError([FromBody] ClientErrorViewModel model)
 			=> Map(await _service.ReportClientErrorAsync(model, User.GetAuthenticatedUserClaims()));
 
 		#endregion
+	}
+
+	/// <summary>Leaves out the per-school switch (the frontend error log must work even when cards are off).</summary>
+	[AttributeUsage(AttributeTargets.Method)]
+	public sealed class SkipReportCardFeatureCheckAttribute : Attribute { }
+
+	/// <summary>
+	/// Report cards are a per-school feature: every endpoint answers 403 until the school has the <c>report_card</c>
+	/// feature switched on (POST /api/school-features). Runs after authentication, so the school comes from the token.
+	/// </summary>
+	public sealed class ReportCardFeatureFilter : IAsyncActionFilter
+	{
+		private readonly ISchoolFeatureService _features;
+
+		public ReportCardFeatureFilter(ISchoolFeatureService features) => _features = features;
+
+		public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
+		{
+			var skip = context.ActionDescriptor.EndpointMetadata.OfType<SkipReportCardFeatureCheckAttribute>().Any();
+			if (!skip)
+			{
+				var claims = context.HttpContext.User.GetAuthenticatedUserClaims();
+				if (!Guid.TryParse(claims?.SchoolId, out var schoolId) || !await _features.IsFeatureEnabledAsync(schoolId, FeatureKeys.ReportCard))
+				{
+					context.Result = new ObjectResult(new BaseResponse
+					{
+						ResponseCode = ResponseCode.Forbidden,
+						ResponseMessage = "Report cards are not switched on for your school yet",
+						Status = "failed"
+					}) { StatusCode = StatusCodes.Status403Forbidden };
+					return;
+				}
+			}
+			await next();
+		}
 	}
 }

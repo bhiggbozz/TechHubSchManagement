@@ -222,7 +222,8 @@ A term report card per student. A subject's score is built from **items** (a Qui
 - **Marks**: CA and exam marks split from `ReportCardSettings` (default 40/60, must total 100); total, then grade by the school's `ReportGradeBand` (admin-editable; default A 70, B 60, C 50, D 45, E 40, F 0; only the lowest score of each grade is stored by the admin, the top is derived).
 - **Overrides**: a manual score on an Auto item is an `Override` that survives regenerate; `Generate` rewrites only `Auto` entries and refuses once any card for the class/term is Approved/Published.
 - **Class build** (`POST /api/report-card/build`): a Hangfire job (`ReportCardBuildJob`, queue `default` - the server only listens to critical/default/low) tracked in `ReportJob`; one live job per class+term (a Queued/Running job older than 30 min is ignored). Creates/refreshes each student's `ReportCard`: average of the subject totals, class position (ties share, 1,2,2,4), attendance from closed class-register sessions in the term dates. Approved/Published cards are left alone. Position is shown only when the class teacher switches `ShowPosition` on.
-- **Permissions**: settings edit = SuperAdministrator or Administrator with `AdminPermission.ManageReportCards` (512, not in FullAdmin). Subject endpoints = HeadTeacher/Administrators, a SubjectTeacher assigned to the subject (`TeacherSubject`), or a ClassTeacher of the class. Card endpoints = HeadTeacher/Administrators or the ClassTeacher of that class. Behaviour ratings are 1..`RatingMax` (default 5) with an optional comment; the default behaviour list is in `ReportCardService.DefaultBehaviourItems`.
+- **Per-school switch**: every `/api/report-card/*` endpoint (except `client-error`) answers 403 "Report cards are not switched on for your school yet" until the school has the `report_card` feature enabled (`SchoolFeature`, `FeatureKeys.ReportCard`). A platform admin switches it on with `POST /api/school-features` `{ schoolId, featureKey: "report_card", isEnabled: true }`. Enforced by `ReportCardFeatureFilter` on the controller.
+- **Permissions**: settings edit = SuperAdministrator or Administrator with `AdminPermission.ManageReportCards` (512, not in FullAdmin). **Only HeadTeacher, Administrators, SuperAdministrator and the ClassTeacher of the class build report cards - SubjectTeachers are excluded from every report-card endpoint** (subject endpoints = HeadTeacher/Administrators, or the ClassTeacher of that class). Card endpoints = HeadTeacher/Administrators or the ClassTeacher of that class. Behaviour ratings are 1..`RatingMax` (default 5) with an optional comment; the default behaviour list is in `ReportCardService.DefaultBehaviourItems`.
 - **Workflow**: `Draft` -> (class teacher `submit`, needs the remark, generated results and no subject waiting for manual grading) `PendingApproval` -> (`approve`: HeadTeacher, SuperAdministrator, or an Administrator with `ManageReportCards`; optional head remark; the card is frozen into `ReportCard.SnapshotJson`) `Approved` -> (`publish` per class+term, same approvers) `Published`. `reject` (reason required) returns a PendingApproval card to Draft with `ReviewNote`. An approver can never change a score. While PendingApproval/Approved/Published the card cannot be edited, scores cannot be regenerated or typed, and the build skips it.
 - **Frozen data** (`GET cards/{id}/print`, `GET class-print`) is the snapshot (school name/logo/address, template key/options, subjects, behaviour, remarks, grade bands); position is nulled unless `ShowPosition` is on. Student: own **Published** cards only (`GET mine`, `.../print`); Parent: linked children's Published cards only (`GET children/{studentId}/cards`, via `StudentParent`); other access returns 404 (not 403) so ids do not leak. Staff print needs the class level (head teacher/admin/that class's class teacher). `class-print` is paged (default 10, max 20).
 - **Frontend errors**: `POST client-error` writes a Serilog error (properties `Source=ReportCardFrontend`, `Step`, `TemplateKey`, `CardId`, `Device`) to ApplicationLogs; capped at 20 per user per hour; never send scores or names.
@@ -242,7 +243,7 @@ A term report card per student. A subject's score is built from **items** (a Qui
 
 | Method | Route | Auth | Description |
 |--------|-------|------|-------------|
-| GET / PUT | `/api/report-card/settings` | staff / Administrator (ManageReportCards) or SuperAdmin | CA/exam split, grade bands, behaviour items, template key/options |
+| GET / PUT | `/api/report-card/settings` | head/class teacher, Administrator / Administrator (ManageReportCards) or SuperAdmin | CA/exam split, grade bands, behaviour items, template key/options |
 | GET | `/api/report-card/subjects/candidates` | staff | `?classroomId&subjectId&termId` - quizzes and assessments to pick from (in-term first) |
 | GET / PUT | `/api/report-card/subjects/items` | staff | Saved items with effective weights / replace items + `missedRule` |
 | GET | `/api/report-card/subjects/preview` | staff | Computes scores without saving |
@@ -294,6 +295,30 @@ A term report card per student. A subject's score is built from **items** (a Qui
 | `AssessmentAssignment` | Id, AssessmentId, TargetType (Student\|Subject\|Classroom), TargetId, SchoolId |
 | `AssessmentAttempt` | Id, AssessmentId, StudentId, SchoolId, AttemptNumber, IsOfficial, Status (InProgress\|Submitted\|PartiallyGraded\|FullyGraded), AutoMarksObtained, ManualMarksObtained, TotalMarks, FinalScorePercent, IsPassed, StartedAt, SubmittedAt, TimeTakenSeconds |
 | `AssessmentAttemptAnswer` | Id, AttemptId, QuestionId, SelectedOptionId, IsCorrect, AutoMarksObtained, TypedAnswer, BoardSessionId, AudioUrl, MaxMarks, IsSkipped |
+
+### Exam Security — analysis done 2026-11-28, nothing below built yet
+
+Assessed whether `Assessment` can serve as a real locked-down exam (not just a graded quiz). Already solid, no work needed: correctness is always computed server-side from `QuestionOptions` (never trusted from the client); the options sent to a student never carry `IsCorrect`; `StartAttempt` enforces one `InProgress` attempt at a time (resume returns the same row, never a second); a second login is rejected (403) while the account has an `InProgress` quiz/assessment attempt (see single-session rule above); `AssessmentConfig.ExpiresAt` blocks starting after a deadline; `ShuffleQuestions` exists; `IsOfficial` keeps retakes from overwriting the real score.
+
+**Real gaps if exam-grade lockdown is wanted later** — split by which side must own each, since anything enforced only in the frontend can be bypassed by a technically competent student:
+
+- **Backend must enforce** (the client can't be trusted to self-police):
+  - Server-side time limit: reject `answer`/`submit` once `now > StartedAt + TimeLimitMinutes` (today `TimeLimitMinutes` and `AutoSubmitOnTimeout` are stored but nothing server-side ever checks them — purely a client-side countdown).
+  - A background timer job (same pattern as `LiveClassTimerService`) that force-submits any `AssessmentAttempt`/`QuizAttempt` left `InProgress` past its limit.
+  - Capture `DeviceIp`/`UserAgent` on `StartAttempt` (not currently columns on `AssessmentAttempt`, unlike `LoginHistory`); flag an attempt whose IP changes mid-attempt.
+  - An integrity-events endpoint: the frontend reports tab-switch/blur/copy/dev-tools/fullscreen-exit signals (it can detect them, but can't itself guarantee they weren't tampered with); backend stores counts/timestamps per attempt and surfaces a flag to the teacher at grading time.
+  - A submission-speed anomaly check (every answer landing within an implausibly short span flags scripted submission).
+  - A cancel/reset endpoint for a stuck `InProgress` attempt (today needs a manual DB edit — see "No cancellation endpoint exists" above).
+- **Frontend should own** (detect + report; these are deterrents/UX, not hard controls):
+  - Visible countdown that calls the real submit endpoint when it hits zero — the backend timer above is the actual backstop, this is just UX.
+  - Page Visibility API to detect tab-switch/blur and report it (can't truly prevent a tab switch, only detect it).
+  - Disable copy/paste/right-click/text-selection (friction only, trivially bypassed by anyone technical).
+  - Fullscreen API enforcement + exit detection, reported as an integrity event.
+  - Best-effort dev-tools-open detection, reported (known to be defeatable; still a signal, not a block).
+  - Block a second tab/window on the same attempt (`localStorage`/`BroadcastChannel` lock) — stops the "two tabs, compare answers" trick.
+  - Optional webcam snapshot capture for teacher review (backend only stores/serves it; only the frontend has camera access).
+
+**Geofencing verdict: not recommended for now.** GPS/browser-geolocation geofencing needs explicit location permission (consent friction, sensitive for minors) and is trivially spoofable (fake-GPS apps, dev-tools override) — near-zero real deterrent for the privacy cost. IP-based geofencing (allowlist the school's known public IP/CIDR, checked server-side on `start`/`answer`) would be worth it only if a school insists exams happen strictly on-premises, and breaks the moment a student is meant to sit an assessment from home. Skip unless a school specifically asks for on-campus-only enforcement.
 
 ### Question Bank
 

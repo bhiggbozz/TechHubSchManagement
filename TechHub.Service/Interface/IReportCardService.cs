@@ -47,6 +47,9 @@ namespace TechHub.Service.Interface
 		Task<BaseResponse> MyCardsAsync(AuthenticatedUserClaims claims);
 		Task<BaseResponse> ChildCardsAsync(Guid studentId, AuthenticatedUserClaims claims);
 
+		/// <summary>Public, no auth: verifies a printed card's QR token. Never returns scores, grades or remarks.</summary>
+		Task<BaseResponse> VerifyCardAsync(Guid cardId, string? token);
+
 		/// <summary>The frontend reports a failed print/render so it is saved in the application log.</summary>
 		Task<BaseResponse> ReportClientErrorAsync(ClientErrorViewModel model, AuthenticatedUserClaims claims);
 	}

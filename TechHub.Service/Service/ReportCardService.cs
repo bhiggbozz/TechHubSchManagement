@@ -27,7 +27,7 @@ namespace TechHub.Service.Service
 		private const int MaxItemsPerSubject = 20;
 		private const int MaxBehaviourItems = 30;
 
-		private static readonly string[] AllStaff = { "SubjectTeacher", "HeadTeacher", "ClassTeacher", "Administrator", "SuperAdministrator" };
+		private static readonly string[] AllStaff = { "HeadTeacher", "ClassTeacher", "Administrator", "SuperAdministrator" };
 
 		public static readonly (string Grade, decimal Min, string Meaning)[] DefaultBands =
 		{
@@ -135,16 +135,16 @@ namespace TechHub.Service.Service
 						{
 							var updated = await scope.Connection.ExecuteAsync(
 								@"UPDATE ReportCardSettings SET CaMaxMarks=@Ca, ExamMaxMarks=@Exam, RatingMax=@Rating, AnnualSummary=@Annual,
-								         TemplateKey=@TemplateKey, TemplateOptions=@TemplateOptions, UpdatedBy=@UserId, UpdatedAt=GETUTCDATE()
+								         TemplateKey=@TemplateKey, TemplateOptions=@TemplateOptions, DefaultAdditionalInfo=@AdditionalInfo, UpdatedBy=@UserId, UpdatedAt=GETUTCDATE()
 								  WHERE SchoolId=@SchoolId",
 								new { Ca = model.CaMaxMarks, Exam = model.ExamMaxMarks, Rating = model.RatingMax, Annual = model.AnnualSummary,
-									model.TemplateKey, model.TemplateOptions, UserId = userId, SchoolId = schoolId }, scope.Transaction);
+									model.TemplateKey, model.TemplateOptions, AdditionalInfo = model.DefaultAdditionalInfo, UserId = userId, SchoolId = schoolId }, scope.Transaction);
 							if (updated == 0)
 								await scope.Connection.ExecuteAsync(
-									@"INSERT INTO ReportCardSettings (Id, SchoolId, CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions, UpdatedBy)
-									  VALUES (NEWID(), @SchoolId, @Ca, @Exam, @Rating, @Annual, @TemplateKey, @TemplateOptions, @UserId)",
+									@"INSERT INTO ReportCardSettings (Id, SchoolId, CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions, DefaultAdditionalInfo, UpdatedBy)
+									  VALUES (NEWID(), @SchoolId, @Ca, @Exam, @Rating, @Annual, @TemplateKey, @TemplateOptions, @AdditionalInfo, @UserId)",
 									new { Ca = model.CaMaxMarks, Exam = model.ExamMaxMarks, Rating = model.RatingMax, Annual = model.AnnualSummary,
-										model.TemplateKey, model.TemplateOptions, UserId = userId, SchoolId = schoolId }, scope.Transaction);
+										model.TemplateKey, model.TemplateOptions, AdditionalInfo = model.DefaultAdditionalInfo, UserId = userId, SchoolId = schoolId }, scope.Transaction);
 
 							if (bands != null)
 							{
@@ -190,6 +190,7 @@ namespace TechHub.Service.Service
 			public bool AnnualSummary { get; set; }
 			public string? TemplateKey { get; set; }
 			public string? TemplateOptions { get; set; }
+			public string? DefaultAdditionalInfo { get; set; }
 		}
 
 		private class BandRow
@@ -212,7 +213,7 @@ namespace TechHub.Service.Service
 		{
 			var p = new Dictionary<string, object> { { "SchoolId", schoolId } };
 			var row = (await _query.QueryAsync<SettingsRow>(
-				"SELECT CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions FROM ReportCardSettings WHERE SchoolId=@SchoolId", p)).FirstOrDefault();
+				"SELECT CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions, DefaultAdditionalInfo FROM ReportCardSettings WHERE SchoolId=@SchoolId", p)).FirstOrDefault();
 			var bands = (await _query.QueryAsync<BandRow>(
 				"SELECT Grade, MinScore, MaxScore, Meaning FROM ReportGradeBand WHERE SchoolId=@SchoolId ORDER BY MinScore DESC", p)).ToList();
 			var behaviour = (await _query.QueryAsync<string>(
@@ -242,6 +243,7 @@ namespace TechHub.Service.Service
 				annualSummary = b.Settings.AnnualSummary,
 				templateKey = b.Settings.TemplateKey,
 				templateOptions = b.Settings.TemplateOptions,
+				defaultAdditionalInfo = b.Settings.DefaultAdditionalInfo,
 				gradeBands = b.Bands.Select(x => new { grade = x.Grade, minScore = x.MinScore, maxScore = x.MaxScore, meaning = x.Meaning }),
 				behaviourItems = b.Behaviour
 			};
@@ -935,7 +937,7 @@ namespace TechHub.Service.Service
 
 		/// <summary>
 		/// Checks the caller, that the class, subject and term belong to the school and are linked, and that the caller may work on
-		/// this subject: head teacher / administrators always; a subject teacher only for subjects they teach; a class teacher for their class.
+		/// this class: head teacher / administrators always; a class teacher only for their own class. Subject teachers do not generate report cards.
 		/// </summary>
 		private async Task<(BaseResponse? Fail, Guid UserId, Guid SchoolId)> GuardSubjectAsync(AuthenticatedUserClaims? claims, Guid classroomId, Guid subjectId, Guid termId)
 		{
@@ -958,13 +960,10 @@ namespace TechHub.Service.Service
 				return (null, userId, schoolId);
 
 			var up = new Dictionary<string, object> { { "U", userId }, { "S", schoolId }, { "C", classroomId }, { "Sub", subjectId } };
-			var allowed = role == "SubjectTeacher"
-				? (await _query.QueryAsync<int>(
-					@"SELECT COUNT(*) FROM TeacherSubject WHERE TeacherId=@U AND SubjectId=@Sub AND SchoolId=@S AND IsActive=1 AND (ClassroomId=@C OR ClassroomId IS NULL)", up)).FirstOrDefault()
-				: (await _query.QueryAsync<int>(
-					"SELECT COUNT(*) FROM ClassroomTeacher WHERE TeacherId=@U AND ClassroomId=@C AND SchoolId=@S AND IsActive=1", up)).FirstOrDefault();
+			var allowed = (await _query.QueryAsync<int>(
+				"SELECT COUNT(*) FROM ClassroomTeacher WHERE TeacherId=@U AND ClassroomId=@C AND SchoolId=@S AND IsActive=1", up)).FirstOrDefault();
 			if (allowed == 0)
-				return (Fail(ResponseCode.Forbidden, "You are not assigned to this subject or class"), userId, schoolId);
+				return (Fail(ResponseCode.Forbidden, "Only this class's teacher, the head teacher or an administrator can work on its report cards"), userId, schoolId);
 			return (null, userId, schoolId);
 		}
 

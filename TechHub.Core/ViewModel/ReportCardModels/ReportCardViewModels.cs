@@ -42,6 +42,10 @@ namespace TechHub.Core.ViewModel.ReportCardModels
 		[StringLength(4000)]
 		public string? TemplateOptions { get; set; }
 
+		/// <summary>Boilerplate note shown on every card that term (e.g. resumption date, fees notice). Null/empty clears it.</summary>
+		[StringLength(1000)]
+		public string? DefaultAdditionalInfo { get; set; }
+
 		public List<GradeBandInput>? GradeBands { get; set; }
 
 		/// <summary>The behaviour items shown on every card (max 30). Null keeps the current list.</summary>
@@ -153,8 +157,16 @@ namespace TechHub.Core.ViewModel.ReportCardModels
 		[StringLength(60)]
 		public string? Step { get; set; }
 
+		/// <summary>Same slot as Step under a different name (e.g. "card-print:load") — newer frontend call sites send this instead.</summary>
+		[StringLength(60)]
+		public string? Context { get; set; }
+
 		[Required, StringLength(1000)]
 		public string Message { get; set; } = string.Empty;
+
+		/// <summary>Optional stack trace. Never send scores or student names.</summary>
+		[StringLength(2000)]
+		public string? Stack { get; set; }
 
 		/// <summary>Browser and device details. Never send scores or student names.</summary>
 		[StringLength(300)]
