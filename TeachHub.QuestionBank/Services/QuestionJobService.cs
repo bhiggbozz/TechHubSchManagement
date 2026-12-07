@@ -428,11 +428,15 @@ public class QuestionJobService : IQuestionJobService
 				return Fail<BaseResponse>(
 					$"Only failed jobs can be retried. Current status: {job.Status}");
 
-			// Reset for background worker to pick up again
+			// Reset for background worker to pick up again. AttemptCount must be reset
+			// too — a permanently-failed job sits at AttemptCount = MaxAttempts, and the
+			// claim query only picks up rows WHERE AttemptCount < MaxAttempts, so leaving
+			// it unreset meant a retried job silently never got claimed again.
 			var retryDict = new Dictionary<string, object>
 			{
 				{ "Status",        "Pending" },
-				{ "FailureReason", string.Empty }
+				{ "FailureReason", string.Empty },
+				{ "AttemptCount",  0 }
 			};
 
 			await _jobCommandRepo.UpdateTableColumnById(retryDict,new KeyValuePair<string, object>("Id", jobId),DatabaseTarget.QuestionBank);
@@ -869,7 +873,7 @@ public class QuestionJobService : IQuestionJobService
 			_logger.Information(
 				"Processing job - JobId: {JobId}, SubTopicId: {SubTopicId}, " +
 				"QuestionType: {Type}, Attempt: {Attempt}",
-				job.Id, job.SubTopicId, job.QuestionType, job.AttemptCount + 1);
+				job.Id, job.SubTopicId, job.QuestionType, job.AttemptCount);
 
 			// ── STEP 2: Mark as Processing — own transaction ─────────────
 			//using (var markScope = _dbTransactionScopeFactory.Create("QuestionBankConnection"))
@@ -1241,7 +1245,11 @@ public class QuestionJobService : IQuestionJobService
 
 			if (job == null) return;
 
-			var newAttemptCount = job.AttemptCount + 1;
+			// job.AttemptCount already reflects the claim query's own increment
+			// (UPDATE ... SET AttemptCount = AttemptCount + 1 ... OUTPUT INSERTED.*)
+			// — adding another +1 here double-counted every real attempt, so
+			// MaxAttempts=10 only ever allowed 5 real tries before permanent failure.
+			var newAttemptCount = job.AttemptCount;
 			var permanentlyFailed = newAttemptCount >= MaxAttempts;
 
 			var failDict = new Dictionary<string, object>
@@ -1319,7 +1327,7 @@ public class QuestionJobService : IQuestionJobService
 
 			var parameters = new MessageParameters
 			{
-				Model = "claude-sonnet-4-5",//AnthropicModels.Claude4Sonnet,
+				Model = "claude-sonnet-5-5", // claude-sonnet-4-5 was retired 2026-11-30
 				MaxTokens = 32000,
 				Messages = messages,
 				System = new List<SystemMessage>
