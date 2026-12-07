@@ -38,7 +38,8 @@ public class MultiTenantMiddleware
 	    || context.Request.Path.StartsWithSegments("/api/PlatformAuth")
 	    || context.Request.Path.StartsWithSegments("/api/PlatformAdmin")
 	    || string.Equals(context.Request.Path, "/api/User/reset-password", StringComparison.OrdinalIgnoreCase)
-	    || string.Equals(context.Request.Path, "/api/User/confirm-password-change", StringComparison.OrdinalIgnoreCase))
+	    || string.Equals(context.Request.Path, "/api/User/confirm-password-change", StringComparison.OrdinalIgnoreCase)
+	    || context.Request.Path.StartsWithSegments("/api/report-card/verify"))
 		{
 			await _next(context);
 			return;

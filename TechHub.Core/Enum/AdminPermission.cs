@@ -20,6 +20,7 @@ public enum AdminPermission
 	ManageSubjects = 64,         // 1000000
 	CreateUsers = 128,           // ✅ NEW: 10000000 - Can create users
 	ManageCalendar = 256,        // 100000000 - Can set up academic sessions, terms and the school calendar
+	ManageReportCards = 512,     // 1000000000 - Can set up report card settings (grade bands, weights, behaviour list) and approve report cards. Not part of FullAdmin.
 
 	BasicAdmin = CreateLessons | ViewReports,  // = 18 (2 + 16)
 	FullAdmin = ApproveClasses | CreateLessons | ManageTeachers | ManageStudents | ViewReports | ManageLessons | ManageSubjects  // = 127

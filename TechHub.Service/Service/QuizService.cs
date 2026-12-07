@@ -2086,8 +2086,14 @@ public class QuizService : IQuizService
                     WHERE qa.SchoolId = '{schoolId}'
                     AND   qz.SchoolId = '{schoolId}'
                     AND   qz.CreatedBy = '{teacherId}'
-                    AND   qa.QuestionType IN (2, 3, 5, 6, 7, 8)
                     AND   qa.ManualMarksObtained IS NULL
+                    AND   (
+                            qa.QuestionType IN (2, 3, 5, 6, 7, 8)
+                            -- A typed answer with no selected option was never auto-gradable,
+                            -- regardless of what QuestionType got stored on the question
+                            -- (e.g. a scanned question mistagged MultipleChoice with no options).
+                            OR (qa.SelectedOptionId IS NULL AND qa.TypedAnswer IS NOT NULL AND qa.TypedAnswer != '')
+                          )
                     AND   qa.IsSkipped = 0
                     AND   att.Status IN ('{QuizAttemptStatus.Submitted}','{QuizAttemptStatus.PartiallyGraded}')
                     ORDER BY att.SubmittedAt DESC";
@@ -2155,8 +2161,14 @@ public class QuizService : IQuizService
                     WHERE qa.SchoolId = '{schoolId}'
                     AND   qz.SchoolId = '{schoolId}'
                     AND   qz.CreatedBy = '{teacherId}'
-                    AND   qa.QuestionType IN (2, 3, 5, 6, 7, 8)
                     AND   qa.ManualMarksObtained IS NULL
+                    AND   (
+                            qa.QuestionType IN (2, 3, 5, 6, 7, 8)
+                            -- A typed answer with no selected option was never auto-gradable,
+                            -- regardless of what QuestionType got stored on the question
+                            -- (e.g. a scanned question mistagged MultipleChoice with no options).
+                            OR (qa.SelectedOptionId IS NULL AND qa.TypedAnswer IS NOT NULL AND qa.TypedAnswer != '')
+                          )
                     AND   qa.IsSkipped = 0
                     AND   att.Status IN ('{QuizAttemptStatus.Submitted}','{QuizAttemptStatus.PartiallyGraded}')
                     ORDER BY att.SubmittedAt DESC";
@@ -2325,7 +2337,10 @@ public class QuizService : IQuizService
                     SELECT COUNT(*) FROM QuizAttemptAnswer
                     WHERE AttemptId = '{answer.AttemptId}'
                     AND   SchoolId  = '{schoolId}'
-                    AND   QuestionType IN (2, 3, 5, 6, 7, 8)
+                    AND   (
+                            QuestionType IN (2, 3, 5, 6, 7, 8)
+                            OR (SelectedOptionId IS NULL AND TypedAnswer IS NOT NULL AND TypedAnswer != '')
+                          )
                     AND   IsSkipped = 0
                     AND   ManualMarksObtained IS NULL", new Dictionary<string, object>());
 

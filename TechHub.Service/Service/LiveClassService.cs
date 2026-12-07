@@ -66,7 +66,7 @@ namespace TechHub.Service.Service
 			_logger = logger;
 		}
 
-		private int ClassMinutes => Math.Clamp(_settings.DurationMinutes, 1, LiveClassSettings.AbsoluteMaxMinutes);
+		private int ClassMinutes => Math.Clamp(_settings.DurationMinutes, 1, _settings.AbsoluteMaxMinutes);
 
 		#region Teacher
 
@@ -427,7 +427,7 @@ namespace TechHub.Service.Service
 					var now = DateTime.UtcNow;
 					var ends = lc.ScheduledEnd.HasValue
 						? Utc(lc.ScheduledEnd.Value)
-						: now.AddMinutes(lc.DurationMinutes > 0 ? Math.Min(lc.DurationMinutes, LiveClassSettings.AbsoluteMaxMinutes) : ClassMinutes);
+						: now.AddMinutes(lc.DurationMinutes > 0 ? Math.Min(lc.DurationMinutes, _settings.AbsoluteMaxMinutes) : ClassMinutes);
 
 					// One statement checks the status and the platform-wide cap together, so two teachers
 					// starting at the same moment cannot both squeeze past the limit.
@@ -874,7 +874,7 @@ namespace TechHub.Service.Service
 		private const int WatOffsetHours = 1;
 
 		/// <summary>Turns the requested start into a UTC slot. No offset sent = school time (WAT).</summary>
-		private static string? ResolveSlot(DateTime requested, int? minutes, int defaultMinutes, out DateTime startUtc, out DateTime endUtc, out int length)
+		private string? ResolveSlot(DateTime requested, int? minutes, int defaultMinutes, out DateTime startUtc, out DateTime endUtc, out int length)
 		{
 			length = minutes ?? defaultMinutes;
 			startUtc = requested.Kind switch
@@ -885,8 +885,8 @@ namespace TechHub.Service.Service
 			};
 			endUtc = startUtc.AddMinutes(length);
 
-			if (length < MinScheduledMinutes || length > LiveClassSettings.AbsoluteMaxMinutes)
-				return $"A live class must be between {MinScheduledMinutes} and {LiveClassSettings.AbsoluteMaxMinutes} minutes long";
+			if (length < MinScheduledMinutes || length > _settings.AbsoluteMaxMinutes)
+				return $"A live class must be between {MinScheduledMinutes} and {_settings.AbsoluteMaxMinutes} minutes long";
 
 			var now = DateTime.UtcNow;
 			if (startUtc < now.AddMinutes(-1))

@@ -213,6 +213,58 @@ A teacher runs a live class for **1 to 3 picked students** (hard cap in code, ne
 | `LiveClass` | Id, SchoolId, LessonId, ClassroomId, SubjectId, TeacherId, Title, Status (Scheduled\|Live\|Ended\|Cancelled), DurationMinutes (<=40), MaxStudents (3), BoardSessionId, RoomName (`lc-{id}`), CreatedAt, StartedAt, EndsAt, EndedAt, EndReason (TeacherEnded\|TimeUp\|Cancelled\|Expired), Warned5, Warned2, IsActive |
 | `LiveClassStudent` | Id, LiveClassId, StudentId, SchoolId, FirstJoinedAt, LastLeftAt, JoinCount, CanSpeak. Unique (LiveClassId, StudentId) |
 
+### Report Cards (phases one and two built; AI drafts, annual summary and the public verification code/QR still to come)
+
+A term report card per student. A subject's score is built from **items** (a Quiz by code, an Assessment by id, or a Manual entry); one item may be the **exam**. Every item scores 0-100 (`FinalScorePercent`, star marks per difficulty are already applied when a quiz/assessment is created). Rules (the arithmetic is the pure `ReportScoring` class, unit-checked):
+- **Weights**: an item has a fixed % of the CA, or shares what is left equally. Fixed weights may not exceed 100% (and must total 100% when no item shares).
+- **Attempt rule per item**: `First` (the official/first attempt), `Highest` or `Latest`. Only submitted attempts count; `PartiallyGraded` counts but is flagged (`pendingGrading`).
+- **Missed item, one rule per subject** (`ReportSubjectConfig.MissedRule`): `Skip` (default: fixed items keep their weight, shared items re-divide what is left; if no shared item is left the fixed ones are rescaled to 100) or `Zero`. An exam that was missed is skipped (total = CA scaled to 100) or counted as 0 by the same rule.
+- **Marks**: CA and exam marks split from `ReportCardSettings` (default 40/60, must total 100); total, then grade by the school's `ReportGradeBand` (admin-editable; default A 70, B 60, C 50, D 45, E 40, F 0; only the lowest score of each grade is stored by the admin, the top is derived).
+- **Overrides**: a manual score on an Auto item is an `Override` that survives regenerate; `Generate` rewrites only `Auto` entries and refuses once any card for the class/term is Approved/Published.
+- **Class build** (`POST /api/report-card/build`): a Hangfire job (`ReportCardBuildJob`, queue `default` - the server only listens to critical/default/low) tracked in `ReportJob`; one live job per class+term (a Queued/Running job older than 30 min is ignored). Creates/refreshes each student's `ReportCard`: average of the subject totals, class position (ties share, 1,2,2,4), attendance from closed class-register sessions in the term dates. Approved/Published cards are left alone. Position is shown only when the class teacher switches `ShowPosition` on.
+- **Per-school switch**: every `/api/report-card/*` endpoint (except `client-error`) answers 403 "Report cards are not switched on for your school yet" until the school has the `report_card` feature enabled (`SchoolFeature`, `FeatureKeys.ReportCard`). A platform admin switches it on with `POST /api/school-features` `{ schoolId, featureKey: "report_card", isEnabled: true }`. Enforced by `ReportCardFeatureFilter` on the controller.
+- **Permissions**: settings edit = SuperAdministrator or Administrator with `AdminPermission.ManageReportCards` (512, not in FullAdmin). **Only HeadTeacher, Administrators, SuperAdministrator and the ClassTeacher of the class build report cards - SubjectTeachers are excluded from every report-card endpoint** (subject endpoints = HeadTeacher/Administrators, or the ClassTeacher of that class). Card endpoints = HeadTeacher/Administrators or the ClassTeacher of that class. Behaviour ratings are 1..`RatingMax` (default 5) with an optional comment; the default behaviour list is in `ReportCardService.DefaultBehaviourItems`.
+- **Workflow**: `Draft` -> (class teacher `submit`, needs the remark, generated results and no subject waiting for manual grading) `PendingApproval` -> (`approve`: HeadTeacher, SuperAdministrator, or an Administrator with `ManageReportCards`; optional head remark; the card is frozen into `ReportCard.SnapshotJson`) `Approved` -> (`publish` per class+term, same approvers) `Published`. `reject` (reason required) returns a PendingApproval card to Draft with `ReviewNote`. An approver can never change a score. While PendingApproval/Approved/Published the card cannot be edited, scores cannot be regenerated or typed, and the build skips it.
+- **Frozen data** (`GET cards/{id}/print`, `GET class-print`) is the snapshot (school name/logo/address, template key/options, subjects, behaviour, remarks, grade bands); position is nulled unless `ShowPosition` is on. Student: own **Published** cards only (`GET mine`, `.../print`); Parent: linked children's Published cards only (`GET children/{studentId}/cards`, via `StudentParent`); other access returns 404 (not 403) so ids do not leak. Staff print needs the class level (head teacher/admin/that class's class teacher). `class-print` is paged (default 10, max 20).
+- **Frontend errors**: `POST client-error` writes a Serilog error (properties `Source=ReportCardFrontend`, `Step`, `TemplateKey`, `CardId`, `Device`) to ApplicationLogs; capped at 20 per user per hour; never send scores or names.
+- PDFs are built on the **frontend** (print CSS, black-and-white safe); the backend only supplies data. Errors are logged with Serilog (ApplicationLogs) and job failures are saved in `ReportJob.Error`.
+
+| Table | Key Columns |
+|-------|-------------|
+| `ReportCardSettings` | SchoolId (unique), CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions |
+| `ReportGradeBand` / `ReportBehaviourItem` | SchoolId, Grade/MinScore/MaxScore/Meaning, SortOrder / Name, SortOrder, IsActive (defaults live in code until a school saves its own) |
+| `ReportScoreItem` | ClassroomId, SubjectId, TermId, ItemType (Quiz\|Assessment\|Manual), SourceId, Name, FixedWeight, IsExam, AttemptRule |
+| `ReportSubjectConfig` | ClassroomId, SubjectId, TermId (unique), MissedRule (Skip\|Zero) |
+| `ReportScoreEntry` | ItemId, StudentId (unique), ScorePercent, AutoPercent, Source (Auto\|Manual\|Override), Taken, PendingGrading |
+| `ReportSubjectResult` | ClassroomId, SubjectId, TermId, StudentId (unique), CaPercent, ExamPercent, CaMarks, ExamMarks, TotalMarks, Grade, ExamMissed, HasPending |
+| `ReportCard` | ClassroomId, StudentId, TermId (unique per student+term), Status (Draft; Approved/Published later), ShowPosition, ClassPosition, ClassSize, AverageScore, AttendancePresent/Total, ClassTeacherRemark, HeadTeacherRemark, SnapshotJson |
+| `ReportCardBehaviour` | CardId, ItemName (unique), Rating, Comment |
+| `ReportJob` | ClassroomId, TermId, JobType, Status (Queued\|Running\|Done\|Failed), Total, Done, Error |
+
+| Method | Route | Auth | Description |
+|--------|-------|------|-------------|
+| GET / PUT | `/api/report-card/settings` | head/class teacher, Administrator / Administrator (ManageReportCards) or SuperAdmin | CA/exam split, grade bands, behaviour items, template key/options |
+| GET | `/api/report-card/subjects/candidates` | staff | `?classroomId&subjectId&termId` - quizzes and assessments to pick from (in-term first) |
+| GET / PUT | `/api/report-card/subjects/items` | staff | Saved items with effective weights / replace items + `missedRule` |
+| GET | `/api/report-card/subjects/preview` | staff | Computes scores without saving |
+| POST | `/api/report-card/subjects/generate` | staff | Computes and saves entries + subject results |
+| GET | `/api/report-card/subjects/sheet` | staff | Last saved results and entries |
+| PUT | `/api/report-card/subjects/score` | staff | `{ itemId, studentId, scorePercent? }` manual score / override; null clears |
+| POST | `/api/report-card/build` | class level | `{ classroomId, termId }` queue the class build, returns a job |
+| GET | `/api/report-card/jobs/{jobId}` | staff | Build progress |
+| GET | `/api/report-card/cards` | class level | `?classroomId&termId` students with card status, average, position |
+| GET / PUT | `/api/report-card/cards/{cardId}` | class level | Full card / `{ classTeacherRemark?, behaviour:[{itemName, rating?, comment?}] }` (Draft only) |
+| PUT | `/api/report-card/classes/{classroomId}/terms/{termId}/show-position` | class level | `{ show }` |
+| POST | `/api/report-card/cards/{cardId}/submit` | class level | Draft -> PendingApproval |
+| POST | `/api/report-card/cards/{cardId}/approve` | HeadTeacher / Administrator (ManageReportCards) / SuperAdmin | `{ headTeacherRemark? }` freezes the card |
+| POST | `/api/report-card/cards/{cardId}/reject` | same | `{ reason }` back to Draft with a note |
+| POST | `/api/report-card/classes/{classroomId}/terms/{termId}/publish` | same | Approved -> Published for the class and term |
+| GET | `/api/report-card/cards/{cardId}/print` | Student / Parent / class level | The frozen card for printing |
+| GET | `/api/report-card/class-print` | class level | `?classroomId&termId&page&pageSize` frozen cards, paged |
+| GET | `/api/report-card/mine` | Student | Own published cards |
+| GET | `/api/report-card/children/{studentId}/cards` | Parent | A linked child's published cards |
+| POST | `/api/report-card/client-error` | any signed-in role | `{ cardId?, templateKey?, step?, message, device? }` |
+
 ### Lesson Planning
 
 | Table | Key Columns |
@@ -243,6 +295,30 @@ A teacher runs a live class for **1 to 3 picked students** (hard cap in code, ne
 | `AssessmentAssignment` | Id, AssessmentId, TargetType (Student\|Subject\|Classroom), TargetId, SchoolId |
 | `AssessmentAttempt` | Id, AssessmentId, StudentId, SchoolId, AttemptNumber, IsOfficial, Status (InProgress\|Submitted\|PartiallyGraded\|FullyGraded), AutoMarksObtained, ManualMarksObtained, TotalMarks, FinalScorePercent, IsPassed, StartedAt, SubmittedAt, TimeTakenSeconds |
 | `AssessmentAttemptAnswer` | Id, AttemptId, QuestionId, SelectedOptionId, IsCorrect, AutoMarksObtained, TypedAnswer, BoardSessionId, AudioUrl, MaxMarks, IsSkipped |
+
+### Exam Security — analysis done 2026-11-28, nothing below built yet
+
+Assessed whether `Assessment` can serve as a real locked-down exam (not just a graded quiz). Already solid, no work needed: correctness is always computed server-side from `QuestionOptions` (never trusted from the client); the options sent to a student never carry `IsCorrect`; `StartAttempt` enforces one `InProgress` attempt at a time (resume returns the same row, never a second); a second login is rejected (403) while the account has an `InProgress` quiz/assessment attempt (see single-session rule above); `AssessmentConfig.ExpiresAt` blocks starting after a deadline; `ShuffleQuestions` exists; `IsOfficial` keeps retakes from overwriting the real score.
+
+**Real gaps if exam-grade lockdown is wanted later** — split by which side must own each, since anything enforced only in the frontend can be bypassed by a technically competent student:
+
+- **Backend must enforce** (the client can't be trusted to self-police):
+  - Server-side time limit: reject `answer`/`submit` once `now > StartedAt + TimeLimitMinutes` (today `TimeLimitMinutes` and `AutoSubmitOnTimeout` are stored but nothing server-side ever checks them — purely a client-side countdown).
+  - A background timer job (same pattern as `LiveClassTimerService`) that force-submits any `AssessmentAttempt`/`QuizAttempt` left `InProgress` past its limit.
+  - Capture `DeviceIp`/`UserAgent` on `StartAttempt` (not currently columns on `AssessmentAttempt`, unlike `LoginHistory`); flag an attempt whose IP changes mid-attempt.
+  - An integrity-events endpoint: the frontend reports tab-switch/blur/copy/dev-tools/fullscreen-exit signals (it can detect them, but can't itself guarantee they weren't tampered with); backend stores counts/timestamps per attempt and surfaces a flag to the teacher at grading time.
+  - A submission-speed anomaly check (every answer landing within an implausibly short span flags scripted submission).
+  - A cancel/reset endpoint for a stuck `InProgress` attempt (today needs a manual DB edit — see "No cancellation endpoint exists" above).
+- **Frontend should own** (detect + report; these are deterrents/UX, not hard controls):
+  - Visible countdown that calls the real submit endpoint when it hits zero — the backend timer above is the actual backstop, this is just UX.
+  - Page Visibility API to detect tab-switch/blur and report it (can't truly prevent a tab switch, only detect it).
+  - Disable copy/paste/right-click/text-selection (friction only, trivially bypassed by anyone technical).
+  - Fullscreen API enforcement + exit detection, reported as an integrity event.
+  - Best-effort dev-tools-open detection, reported (known to be defeatable; still a signal, not a block).
+  - Block a second tab/window on the same attempt (`localStorage`/`BroadcastChannel` lock) — stops the "two tabs, compare answers" trick.
+  - Optional webcam snapshot capture for teacher review (backend only stores/serves it; only the frontend has camera access).
+
+**Geofencing verdict: not recommended for now.** GPS/browser-geolocation geofencing needs explicit location permission (consent friction, sensitive for minors) and is trivially spoofable (fake-GPS apps, dev-tools override) — near-zero real deterrent for the privacy cost. IP-based geofencing (allowlist the school's known public IP/CIDR, checked server-side on `start`/`answer`) would be worth it only if a school insists exams happen strictly on-premises, and breaks the moment a student is meant to sit an assessment from home. Skip unless a school specifically asks for on-campus-only enforcement.
 
 ### Question Bank
 
@@ -481,6 +557,8 @@ A teacher runs a live class for **1 to 3 picked students** (hard cap in code, ne
 | GET | `/api/live-class/{id}` | owner teacher or picked student | One class with its students (404 for anyone else) |
 
 **Board hub `/hubs/live-board`** (SignalR, JWT in `?access_token=`). Invoke: `JoinClass(liveClassId)` → snapshot `{ currentBoard, boards[], strokes[], seq, secondsRemaining }` (`strokes[]` = every stroke on **every** board in drawing order, each tagged with its board number in `currentBoard`, so a late joiner rebuilds all boards at once); teacher only: `SendStroke(liveClassId, stroke)`, `RemoveStroke(liveClassId, strokeId)`, `ClearBoard(liveClassId)`, `SwitchBoard(liveClassId, boardIndex 1..200)`. Server → clients: `Stroke`, `StrokeRemoved`, `BoardCleared`, `BoardChanged`, `Presence {userId, role, joined}`, `Warning {minutesLeft}`, `SpeakChanged {studentId, canSpeak}`, `ClassEnded {reason}`. Limits: 5000 points/stroke, 20000 strokes/board.
+
+**Raised hands** (same hub): student `RaiseHand(liveClassId)` / `LowerHand(liveClassId)`, teacher `LowerStudentHand(liveClassId, studentId)`. The server keeps an ordered queue per class (in memory, idempotent raise) and sends the whole queue to the class group as `HandQueueChanged { queue: [{ studentId, studentName }] }` after every change, including a student leaving (only when their last connection drops). `JoinClass` also returns `handQueue`. The queue vanishes with the room when the class ends.
 
 **Private student boards** (same hub): each picked student has their own board (created when they first join), separate from the teacher's. Student: `SendMyStroke(liveClassId, stroke)`, `RemoveMyStroke(liveClassId, strokeId)`, `ClearMyBoard(liveClassId)`, `SwitchMyBoard(liveClassId, boardIndex)`. Teacher: `GetStudentBoard(liveClassId, studentId)`, `SendStudentBoardStroke(liveClassId, studentId, stroke)`, `RemoveStudentBoardStroke(...)`, `ClearStudentBoard(...)`, and `ShareStudentBoard(liveClassId, studentId?)` (null stops sharing; one shared board at a time, view only). Visibility is enforced on the server: a student board's events and snapshots go only to the teacher, the owner, and — while shared — the rest of the class; other students get "You can't view that board". Events (all carry `studentId`): `StudentStroke`, `StudentStrokeRemoved`, `StudentBoardCleared`, `StudentBoardChanged`, `BoardShared {studentId|null, snapshot}`. The teacher can always write on a student's board (strokes carry `author`). `JoinClass` also returns `sharedStudentId`, a student's `myBoard`, and for the teacher `studentBoards[]`. Student boards live in memory only — not saved to the replay. Messages over 256 KB (`MaximumReceiveMessageSize`) disconnect the sender; the clients should still split very long strokes.
 
@@ -758,6 +836,13 @@ Alternative route hitting `IPerformanceDashboardService.GetStudentQuizPerformanc
 - **Frontend containers** (`/docker/bluethub-or/docker-compose.yml`): `bluethub-web` (3010→80, image `bluethub-or-web:latest`, domain bluetsch.com/www), `bluethub-landing` (3001→80), `scholarlyhub` (3011→80, domain platform.bluetsch.com `/`).
 - **nginx**: `api.bluetsch.com`→8080, `www`+apex `bluetsch.com`→3010, `platform.bluetsch.com`→3011 (+ `/api/`→8082); Let's Encrypt via certbot (reload: `nginx -t && systemctl reload nginx`).
 - **Container port gotcha**: modern `aspnet:8.0` images default `ASPNETCORE_HTTP_PORTS=8080` — pin `ENV ASPNETCORE_HTTP_PORTS=80` in Dockerfiles or map `-p 8082:8080`. A bare `-p 8082:80` gives 502/`000` if not pinned.
+
+### Local Development DB — NOT `appsettings.json`
+- **`appsettings.json`'s `ConnectionStrings` (`DbConnectionString`/`QuestionBankConnection`/`LogsDb`, pointing at `SQL8010.site4now.net`/`db_ac4720_techhub`) are not what the local dev server actually connects to.** `appsettings.Development.json` has no connection-string override either. The real local target is layered in by **.NET User Secrets**, loaded via `builder.Configuration.AddUserSecrets("803fb1d4-4972-4fcc-9c84-a09fd0487722")` in `TechhubMS/Program.cs` (~line 59), which overrides everything in the committed JSON files. Secrets file: `C:\Users\hp\AppData\Roaming\Microsoft\UserSecrets\803fb1d4-4972-4fcc-9c84-a09fd0487722\secrets.json` (not in git, local machine only).
+- Those secrets point `DbConnectionString`/`QuestionBankConnection`/`LogsDb` at `Server=127.0.0.1,14330;Initial Catalog=techhub_test;User Id=techhub_test_app;...` — i.e. a **SQL Server container (`techhub-sql`) running on the production VPS** (`191.215.35.9`, published there as `1433`), reached locally only through an SSH tunnel. The DB itself is called `techhub_test` — a separate dev/test database on the same VPS, not the live `db_ac4720_techhub` on site4now.
+- **Before running the dev server locally, the tunnel must be open**: `ssh -i "C:\Users\hp\Desktop\TechHub\github_actions" -N -L 14330:localhost:1433 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new root@191.215.35.9`. Verify with a raw TCP probe to `127.0.0.1:14330` before assuming it's up.
+- **If the dev server fails to start with a Hangfire `SqlServerStorage` / `Win32Exception 258` timeout** (surfaces via `BackgroundJobService.ScheduleMediaCleanup()` at app startup), this almost always means the tunnel is down or the VPS is unreachable — it is *not* a site4now/shared-hosting issue, since site4now isn't used locally at all. Check the tunnel first.
+- **The SSH tunnel dies whenever the local machine's network path changes** (e.g. the egress IP rotates, switching WiFi/hotspot) and must be manually reopened each time — it does not auto-reconnect. A one-off outage was once traced to the local WiFi (MTN Nigeria mobile network, CGNAT-shared IP) landing on an address with a bad upstream reputation, fully blackholing traffic to the VPS from that one IP with no firewall involved on the VPS side (fail2ban not installed, hPanel firewall empty, UFW inactive, iptables default ACCEPT) — the fix was simply waiting for/forcing the IP to rotate, not a server-side change.
 
 ### Email (Mailtrap)
 - **Production**: `EmailSettings:Provider=MailtrapApi` → `POST https://send.api.mailtrap.io/api/send` with `Authorization: Bearer <EmailSettings:MailtrapApiToken>` (token in appsettings / `.env`), JSON `{from, to[], subject, html, category}`, and a non-empty `User-Agent` (edge protection may block bare requests). Response `200 {success:true, message_ids:[...]}`.

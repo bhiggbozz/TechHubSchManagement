@@ -67,6 +67,12 @@
 	string EnqueueLessonImageGeneration(Guid lessonId, Guid schoolId, Guid userId);
 
 	/// <summary>
+	/// Enqueue the build of one class's report cards for a term. The ReportJob row (already committed)
+	/// tracks progress and errors.
+	/// </summary>
+	string EnqueueReportCardBuild(Guid reportJobId);
+
+	/// <summary>
 	/// ✅ NEW: Schedule the daily cleanup of the ApplicationLogs table
 	/// (rows older than 90 days, batched deletes of 5,000).
 	/// Job id: "cleanup-application-logs".

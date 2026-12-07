@@ -12,4 +12,7 @@ public static class FeatureKeys
 
 	/// <summary>Live classes (teacher + up to 3 students, audio and board).</summary>
 	public const string LiveClass = "live_class";
+
+	/// <summary>Term report cards (scores, class build, approval, print data).</summary>
+	public const string ReportCard = "report_card";
 }

@@ -59,6 +59,9 @@ namespace TechhubMS
 			services.AddScoped<MediaUploadJob>();
 			services.AddScoped<MediaCleanupJob>();
 			services.AddScoped<LessonImageGenerationJob>();
+			services.AddScoped<ReportCardBuildJob>();
+			services.AddScoped<IReportCardService, ReportCardService>();
+			services.AddScoped<TechhubMS.Controllers.ReportCardFeatureFilter>();
 
 			services.AddScoped<IMediaService, MediaService>();
 			services.AddScoped<IClassPreparationService, ClassPreparationService>();
