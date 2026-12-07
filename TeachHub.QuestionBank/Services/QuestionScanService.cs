@@ -360,7 +360,7 @@ public class QuestionScanService : IQuestionScanService
 
 				var parameters = new MessageParameters
 				{
-					Model = Anthropic.SDK.Constants.AnthropicModels.Claude4Sonnet,
+					Model = "claude-sonnet-5-5", // Claude4Sonnet (claude-sonnet-4-5) was retired 2026-11-30
 					MaxTokens = 4096,
 					Messages = messages,
 					System = new List<SystemMessage>
