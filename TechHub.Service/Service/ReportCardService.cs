@@ -135,16 +135,19 @@ namespace TechHub.Service.Service
 						{
 							var updated = await scope.Connection.ExecuteAsync(
 								@"UPDATE ReportCardSettings SET CaMaxMarks=@Ca, ExamMaxMarks=@Exam, RatingMax=@Rating, AnnualSummary=@Annual,
-								         TemplateKey=@TemplateKey, TemplateOptions=@TemplateOptions, DefaultAdditionalInfo=@AdditionalInfo, UpdatedBy=@UserId, UpdatedAt=GETUTCDATE()
+								         TemplateKey=@TemplateKey, TemplateOptions=@TemplateOptions, DefaultAdditionalInfo=@AdditionalInfo,
+								         CaEnabled=@CaEnabled, CaTemplateKey=@CaTemplateKey, CaTemplateOptions=@CaTemplateOptions, UpdatedBy=@UserId, UpdatedAt=GETUTCDATE()
 								  WHERE SchoolId=@SchoolId",
 								new { Ca = model.CaMaxMarks, Exam = model.ExamMaxMarks, Rating = model.RatingMax, Annual = model.AnnualSummary,
-									model.TemplateKey, model.TemplateOptions, AdditionalInfo = model.DefaultAdditionalInfo, UserId = userId, SchoolId = schoolId }, scope.Transaction);
+									model.TemplateKey, model.TemplateOptions, AdditionalInfo = model.DefaultAdditionalInfo,
+									CaEnabled = model.CaEnabled, model.CaTemplateKey, model.CaTemplateOptions, UserId = userId, SchoolId = schoolId }, scope.Transaction);
 							if (updated == 0)
 								await scope.Connection.ExecuteAsync(
-									@"INSERT INTO ReportCardSettings (Id, SchoolId, CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions, DefaultAdditionalInfo, UpdatedBy)
-									  VALUES (NEWID(), @SchoolId, @Ca, @Exam, @Rating, @Annual, @TemplateKey, @TemplateOptions, @AdditionalInfo, @UserId)",
+									@"INSERT INTO ReportCardSettings (Id, SchoolId, CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions, DefaultAdditionalInfo, CaEnabled, CaTemplateKey, CaTemplateOptions, UpdatedBy)
+									  VALUES (NEWID(), @SchoolId, @Ca, @Exam, @Rating, @Annual, @TemplateKey, @TemplateOptions, @AdditionalInfo, @CaEnabled, @CaTemplateKey, @CaTemplateOptions, @UserId)",
 									new { Ca = model.CaMaxMarks, Exam = model.ExamMaxMarks, Rating = model.RatingMax, Annual = model.AnnualSummary,
-										model.TemplateKey, model.TemplateOptions, AdditionalInfo = model.DefaultAdditionalInfo, UserId = userId, SchoolId = schoolId }, scope.Transaction);
+										model.TemplateKey, model.TemplateOptions, AdditionalInfo = model.DefaultAdditionalInfo,
+										CaEnabled = model.CaEnabled, model.CaTemplateKey, model.CaTemplateOptions, UserId = userId, SchoolId = schoolId }, scope.Transaction);
 
 							if (bands != null)
 							{
@@ -191,6 +194,9 @@ namespace TechHub.Service.Service
 			public string? TemplateKey { get; set; }
 			public string? TemplateOptions { get; set; }
 			public string? DefaultAdditionalInfo { get; set; }
+			public bool CaEnabled { get; set; }
+			public string? CaTemplateKey { get; set; }
+			public string? CaTemplateOptions { get; set; }
 		}
 
 		private class BandRow
@@ -213,7 +219,7 @@ namespace TechHub.Service.Service
 		{
 			var p = new Dictionary<string, object> { { "SchoolId", schoolId } };
 			var row = (await _query.QueryAsync<SettingsRow>(
-				"SELECT CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions, DefaultAdditionalInfo FROM ReportCardSettings WHERE SchoolId=@SchoolId", p)).FirstOrDefault();
+				"SELECT CaMaxMarks, ExamMaxMarks, RatingMax, AnnualSummary, TemplateKey, TemplateOptions, DefaultAdditionalInfo, CaEnabled, CaTemplateKey, CaTemplateOptions FROM ReportCardSettings WHERE SchoolId=@SchoolId", p)).FirstOrDefault();
 			var bands = (await _query.QueryAsync<BandRow>(
 				"SELECT Grade, MinScore, MaxScore, Meaning FROM ReportGradeBand WHERE SchoolId=@SchoolId ORDER BY MinScore DESC", p)).ToList();
 			var behaviour = (await _query.QueryAsync<string>(
@@ -244,6 +250,9 @@ namespace TechHub.Service.Service
 				templateKey = b.Settings.TemplateKey,
 				templateOptions = b.Settings.TemplateOptions,
 				defaultAdditionalInfo = b.Settings.DefaultAdditionalInfo,
+				caEnabled = b.Settings.CaEnabled,
+				caTemplateKey = b.Settings.CaTemplateKey,
+				caTemplateOptions = b.Settings.CaTemplateOptions,
 				gradeBands = b.Bands.Select(x => new { grade = x.Grade, minScore = x.MinScore, maxScore = x.MaxScore, meaning = x.Meaning }),
 				behaviourItems = b.Behaviour
 			};
@@ -937,13 +946,16 @@ namespace TechHub.Service.Service
 
 		/// <summary>
 		/// Checks the caller, that the class, subject and term belong to the school and are linked, and that the caller may work on
-		/// this class: head teacher / administrators always; a class teacher only for their own class. Subject teachers do not generate report cards.
+		/// this subject: head teacher / administrators always; a class teacher only for their own class; a subject teacher only for
+		/// a subject they actually teach (TeacherSubject). Subject teachers pick CA items for their own subject but still cannot
+		/// touch class-level cards (GuardClassAsync) — they know which quiz/assessment belongs in their subject's CA; the class
+		/// teacher or admin does not necessarily know that for every subject.
 		/// </summary>
 		private async Task<(BaseResponse? Fail, Guid UserId, Guid SchoolId)> GuardSubjectAsync(AuthenticatedUserClaims? claims, Guid classroomId, Guid subjectId, Guid termId)
 		{
 			if (!TryCaller(claims, out var userId, out var schoolId, out var role))
 				return (Fail(ResponseCode.Unauthorized, "Invalid user context"), Guid.Empty, Guid.Empty);
-			if (!AllStaff.Contains(role))
+			if (!AllStaff.Contains(role) && !string.Equals(role, "SubjectTeacher", StringComparison.OrdinalIgnoreCase))
 				return (Fail(ResponseCode.Forbidden, "Only staff can work on report cards"), userId, schoolId);
 			if (classroomId == Guid.Empty || subjectId == Guid.Empty || termId == Guid.Empty)
 				return (Fail(ResponseCode.BadRequest, "Class, subject and term are required"), userId, schoolId);
@@ -960,12 +972,25 @@ namespace TechHub.Service.Service
 				return (null, userId, schoolId);
 
 			var up = new Dictionary<string, object> { { "U", userId }, { "S", schoolId }, { "C", classroomId }, { "Sub", subjectId } };
+
+			if (string.Equals(role, "SubjectTeacher", StringComparison.OrdinalIgnoreCase))
+			{
+				var teachesSubject = (await _query.QueryAsync<int>(
+					"SELECT COUNT(*) FROM TeacherSubject WHERE TeacherId=@U AND SubjectId=@Sub AND SchoolId=@S AND IsActive=1", up)).FirstOrDefault();
+				if (teachesSubject == 0)
+					return (Fail(ResponseCode.Forbidden, "Only a teacher of this subject can work on its score items"), userId, schoolId);
+				return (null, userId, schoolId);
+			}
+
 			var allowed = (await _query.QueryAsync<int>(
 				"SELECT COUNT(*) FROM ClassroomTeacher WHERE TeacherId=@U AND ClassroomId=@C AND SchoolId=@S AND IsActive=1", up)).FirstOrDefault();
 			if (allowed == 0)
 				return (Fail(ResponseCode.Forbidden, "Only this class's teacher, the head teacher or an administrator can work on its report cards"), userId, schoolId);
 			return (null, userId, schoolId);
 		}
+
+		/// <summary>Term (default) | CA. Anything else also falls back to Term.</summary>
+		private static string NormalizeCardType(string? t) => string.Equals(t, "CA", StringComparison.OrdinalIgnoreCase) ? "CA" : "Term";
 
 		private static string? NormalizeType(string? t) => (t ?? string.Empty).Trim().ToLowerInvariant() switch
 		{

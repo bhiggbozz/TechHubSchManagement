@@ -1011,6 +1011,22 @@ public class QuestionJobService : IQuestionJobService
 					{
 						var questionId = Guid.NewGuid();
 
+						// Claude is told to extract lettered options for an "Objective"
+						// job, but the source image may genuinely have none (e.g. an
+						// open-ended calculation problem) — extracted.Options then comes
+						// back empty, no QuestionOptions rows ever get saved below, and a
+						// question stored as MultipleChoice with zero options can only ever
+						// be answered with free text. Downgrade it to ShortAnswer so the
+						// stored type matches what can actually be graded.
+						var hasUsableOptions = extracted.Options?.Any(o =>
+							!string.IsNullOrWhiteSpace(o.PlainText) ||
+							!string.IsNullOrWhiteSpace(o.Html)) == true;
+
+						var effectiveQuestionType =
+							job.QuestionType == "Objective" && !hasUsableOptions
+								? QuestionType.ShortAnswer
+								: ParseQuestionType(job.QuestionType);
+
 						// ── 6a: Save question record ──────────────────────
 						var question = new Questions
 						{
@@ -1029,7 +1045,7 @@ public class QuestionJobService : IQuestionJobService
 							// Derive a plain-text preview instead of leaving it empty.
 							Title = DeriveTitleFromHtml(extracted.QuestionHtml),
 							TextContent = string.Empty,
-							QuestionType = ParseQuestionType(job.QuestionType),
+							QuestionType = effectiveQuestionType,
 							QuestionHtml = extracted.QuestionHtml
 												?? string.Empty,
 							ContentParts = extracted.ContentPartsJson
@@ -1112,7 +1128,7 @@ public class QuestionJobService : IQuestionJobService
 						}
 
 						// ── 6c: Save options for Objective questions ───────
-						if (job.QuestionType == "Objective" && extracted.Options?.Any() == true)
+						if (job.QuestionType == "Objective" && hasUsableOptions)
 						{
 							var optionCount = 0;
 

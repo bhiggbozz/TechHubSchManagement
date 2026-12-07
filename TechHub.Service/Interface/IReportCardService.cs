@@ -30,7 +30,7 @@ namespace TechHub.Service.Interface
 		/// <summary>Runs a queued class build. Called by the background job; throws on failure so the job retries.</summary>
 		Task RunBuildJobAsync(Guid jobId);
 
-		Task<BaseResponse> ListCardsAsync(Guid classroomId, Guid termId, AuthenticatedUserClaims claims);
+		Task<BaseResponse> ListCardsAsync(Guid classroomId, Guid termId, string? cardType, AuthenticatedUserClaims claims);
 		Task<BaseResponse> GetCardAsync(Guid cardId, AuthenticatedUserClaims claims);
 		Task<BaseResponse> SaveCardAsync(Guid cardId, SaveCardViewModel model, AuthenticatedUserClaims claims);
 		Task<BaseResponse> SetShowPositionAsync(Guid classroomId, Guid termId, bool show, AuthenticatedUserClaims claims);
@@ -39,11 +39,11 @@ namespace TechHub.Service.Interface
 		Task<BaseResponse> SubmitCardAsync(Guid cardId, AuthenticatedUserClaims claims);
 		Task<BaseResponse> ApproveCardAsync(Guid cardId, ApproveCardViewModel model, AuthenticatedUserClaims claims);
 		Task<BaseResponse> RejectCardAsync(Guid cardId, RejectCardViewModel model, AuthenticatedUserClaims claims);
-		Task<BaseResponse> PublishClassAsync(Guid classroomId, Guid termId, AuthenticatedUserClaims claims);
+		Task<BaseResponse> PublishClassAsync(Guid classroomId, Guid termId, string? cardType, AuthenticatedUserClaims claims);
 
 		// Frozen card data (what the frontend prints), and the student/parent views
 		Task<BaseResponse> GetFrozenCardAsync(Guid cardId, AuthenticatedUserClaims claims);
-		Task<BaseResponse> ClassPrintAsync(Guid classroomId, Guid termId, int page, int pageSize, AuthenticatedUserClaims claims);
+		Task<BaseResponse> ClassPrintAsync(Guid classroomId, Guid termId, string? cardType, int page, int pageSize, AuthenticatedUserClaims claims);
 		Task<BaseResponse> MyCardsAsync(AuthenticatedUserClaims claims);
 		Task<BaseResponse> ChildCardsAsync(Guid studentId, AuthenticatedUserClaims claims);
 

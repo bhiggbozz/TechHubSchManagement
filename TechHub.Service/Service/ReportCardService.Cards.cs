@@ -32,6 +32,7 @@ namespace TechHub.Service.Service
 			public DateTime CreatedAt { get; set; }
 			public DateTime? StartedAt { get; set; }
 			public DateTime? FinishedAt { get; set; }
+			public string CardType { get; set; } = "Term";
 		}
 
 		private static object JobPayload(JobRow j) => new
@@ -51,16 +52,24 @@ namespace TechHub.Service.Service
 					var (fail, userId, schoolId) = await GuardClassAsync(claims, model.ClassroomId);
 					if (fail != null) return fail;
 
+					var cardType = NormalizeCardType(model.CardType);
+					if (cardType == "CA")
+					{
+						var settings = await LoadSettingsBundleAsync(schoolId);
+						if (!settings.Settings.CaEnabled)
+							return Fail(ResponseCode.BadRequest, "CA report cards aren't enabled for this school.");
+					}
+
 					var termOk = (await _query.QueryAsync<int>(
 						"SELECT COUNT(*) FROM AcademicTerm WHERE Id=@T AND SchoolId=@S AND IsActive=1",
 						new Dictionary<string, object> { { "T", model.TermId }, { "S", schoolId } })).FirstOrDefault();
 					if (termOk == 0) return Fail(ResponseCode.NotFound, "Term not found");
 
-					// One live build per class and term: pressing the button twice returns the first job.
+					// One live build per class, term and type: pressing the button twice returns the first job.
 					var running = (await _query.QueryAsync<JobRow>(
-						@"SELECT TOP 1 Id, SchoolId, ClassroomId, TermId, JobType, Status, Total, Done, Error, CreatedAt, StartedAt, FinishedAt FROM ReportJob
-						  WHERE ClassroomId=@C AND TermId=@T AND JobType='BuildCards' AND Status IN ('Queued','Running') AND CreatedAt > @Since ORDER BY CreatedAt DESC",
-						new Dictionary<string, object> { { "C", model.ClassroomId }, { "T", model.TermId }, { "Since", DateTime.UtcNow - StaleJobAge } })).FirstOrDefault();
+						@"SELECT TOP 1 Id, SchoolId, ClassroomId, TermId, JobType, Status, Total, Done, Error, CreatedAt, StartedAt, FinishedAt, CardType FROM ReportJob
+						  WHERE ClassroomId=@C AND TermId=@T AND JobType='BuildCards' AND CardType=@CardType AND Status IN ('Queued','Running') AND CreatedAt > @Since ORDER BY CreatedAt DESC",
+						new Dictionary<string, object> { { "C", model.ClassroomId }, { "T", model.TermId }, { "CardType", cardType }, { "Since", DateTime.UtcNow - StaleJobAge } })).FirstOrDefault();
 					if (running != null)
 						return Ok("A build is already in progress for this class and term", JobPayload(running));
 
@@ -71,8 +80,8 @@ namespace TechHub.Service.Service
 						try
 						{
 							await scope.Connection.ExecuteAsync(
-								"INSERT INTO ReportJob (Id, SchoolId, ClassroomId, TermId, JobType, Status, Total, CreatedBy) VALUES (@Id, @S, @C, @T, 'BuildCards', 'Queued', @Total, @UserId)",
-								new { Id = jobId, S = schoolId, C = model.ClassroomId, T = model.TermId, Total = students, UserId = userId }, scope.Transaction);
+								"INSERT INTO ReportJob (Id, SchoolId, ClassroomId, TermId, JobType, Status, Total, CardType, CreatedBy) VALUES (@Id, @S, @C, @T, 'BuildCards', 'Queued', @Total, @CardType, @UserId)",
+								new { Id = jobId, S = schoolId, C = model.ClassroomId, T = model.TermId, Total = students, CardType = cardType, UserId = userId }, scope.Transaction);
 							await scope.CommitAsync();
 						}
 						catch
@@ -100,7 +109,7 @@ namespace TechHub.Service.Service
 		/// <summary>The job row; pass the school to scope it to the caller's school, or null for the worker, which has no caller.</summary>
 		private async Task<JobRow?> LoadJobAsync(Guid jobId, Guid? schoolId)
 		{
-			const string select = "SELECT Id, SchoolId, ClassroomId, TermId, JobType, Status, Total, Done, Error, CreatedAt, StartedAt, FinishedAt FROM ReportJob WHERE Id=@Id";
+			const string select = "SELECT Id, SchoolId, ClassroomId, TermId, JobType, Status, Total, Done, Error, CreatedAt, StartedAt, FinishedAt, CardType FROM ReportJob WHERE Id=@Id";
 			if (schoolId.HasValue)
 				return (await _query.QueryAsync<JobRow>(select + " AND SchoolId=@S",
 					new Dictionary<string, object> { { "Id", jobId }, { "S", schoolId.Value } })).FirstOrDefault();
@@ -208,9 +217,11 @@ namespace TechHub.Service.Service
 				new Dictionary<string, object> { { "T", job.TermId }, { "S", job.SchoolId } })).FirstOrDefault()
 				?? throw new InvalidOperationException("Term not found");
 
+			// A CA card averages each subject's CA mark only (no exam yet exists at this point in the term); a term card averages the combined total.
+			var averageColumn = job.CardType == "CA" ? "CaMarks" : "TotalMarks";
 			var averages = (await _query.QueryAsync<AverageRow>(
-				@"SELECT StudentId, AVG(TotalMarks) AS Average FROM ReportSubjectResult
-				  WHERE ClassroomId=@C AND TermId=@T AND TotalMarks IS NOT NULL GROUP BY StudentId",
+				$@"SELECT StudentId, AVG({averageColumn}) AS Average FROM ReportSubjectResult
+				  WHERE ClassroomId=@C AND TermId=@T AND {averageColumn} IS NOT NULL GROUP BY StudentId",
 				new Dictionary<string, object> { { "C", job.ClassroomId }, { "T", job.TermId } })).ToDictionary(a => a.StudentId, a => ReportScoring.Round(a.Average));
 
 			// Attendance: closed class-register sessions in the term, and how many the student was present for. Optional: a failure leaves it blank.
@@ -236,8 +247,8 @@ namespace TechHub.Service.Service
 			}
 
 			var existing = (await _query.QueryAsync<ExistingCardRow>(
-				"SELECT Id, StudentId, Status FROM ReportCard WHERE ClassroomId=@C AND TermId=@T",
-				new Dictionary<string, object> { { "C", job.ClassroomId }, { "T", job.TermId } })).ToDictionary(c => c.StudentId);
+				"SELECT Id, StudentId, Status FROM ReportCard WHERE ClassroomId=@C AND TermId=@T AND CardType=@CardType",
+				new Dictionary<string, object> { { "C", job.ClassroomId }, { "T", job.TermId }, { "CardType", job.CardType } })).ToDictionary(c => c.StudentId);
 
 			// Standard competition ranking: equal averages share a position (1, 2, 2, 4).
 			var ranked = averages.OrderByDescending(a => a.Value).ToList();
@@ -263,17 +274,18 @@ namespace TechHub.Service.Service
 						Pos = positions.TryGetValue(st.Id, out var pos) ? pos : (int?)null,
 						Size = hasAvg ? ranked.Count : (int?)null,
 						Present = attendanceTotal.HasValue ? presentByStudent.GetValueOrDefault(st.Id) : (int?)null,
-						Total = attendanceTotal
+						Total = attendanceTotal,
+						CardType = job.CardType
 					};
 
 					var updated = await scope.Connection.ExecuteAsync(
 						@"UPDATE ReportCard SET AverageScore=@Avg, ClassPosition=@Pos, ClassSize=@Size, AttendancePresent=@Present, AttendanceTotal=@Total,
 						         SessionId=@Session, UpdatedAt=GETUTCDATE()
-						  WHERE StudentId=@St AND TermId=@T", args, scope.Transaction);
+						  WHERE StudentId=@St AND TermId=@T AND CardType=@CardType", args, scope.Transaction);
 					if (updated == 0)
 						await scope.Connection.ExecuteAsync(
-							@"INSERT INTO ReportCard (Id, SchoolId, ClassroomId, StudentId, SessionId, TermId, AverageScore, ClassPosition, ClassSize, AttendancePresent, AttendanceTotal)
-							  VALUES (NEWID(), @S, @C, @St, @Session, @T, @Avg, @Pos, @Size, @Present, @Total)", args, scope.Transaction);
+							@"INSERT INTO ReportCard (Id, SchoolId, ClassroomId, StudentId, SessionId, TermId, AverageScore, ClassPosition, ClassSize, AttendancePresent, AttendanceTotal, CardType)
+							  VALUES (NEWID(), @S, @C, @St, @Session, @T, @Avg, @Pos, @Size, @Present, @Total, @CardType)", args, scope.Transaction);
 					built++;
 				}
 				await scope.CommitAsync();
@@ -305,7 +317,7 @@ namespace TechHub.Service.Service
 			public bool HasRemark { get; set; }
 		}
 
-		public async Task<BaseResponse> ListCardsAsync(Guid classroomId, Guid termId, AuthenticatedUserClaims claims)
+		public async Task<BaseResponse> ListCardsAsync(Guid classroomId, Guid termId, string? cardType, AuthenticatedUserClaims claims)
 		{
 			using (LogContext.PushProperty("RequestedBy", claims?.UserId))
 			{
@@ -313,6 +325,7 @@ namespace TechHub.Service.Service
 				{
 					var (fail, _, schoolId) = await GuardClassAsync(claims, classroomId);
 					if (fail != null) return fail;
+					var type = NormalizeCardType(cardType);
 
 					var rows = (await _query.QueryAsync<CardListRow>(
 						@"SELECT u.Id AS StudentId, LTRIM(RTRIM(u.FirstName + ' ' + u.LastName)) AS Name,
@@ -322,13 +335,13 @@ namespace TechHub.Service.Service
 						         CAST(CASE WHEN c.ClassTeacherRemark IS NULL OR c.ClassTeacherRemark = '' THEN 0 ELSE 1 END AS BIT) AS HasRemark
 						  FROM Users u
 						  JOIN StudentClassroom sc ON sc.StudentId = u.Id AND sc.ClassroomId = @C AND sc.IsActive = 1
-						  LEFT JOIN ReportCard c ON c.StudentId = u.Id AND c.TermId = @T
+						  LEFT JOIN ReportCard c ON c.StudentId = u.Id AND c.TermId = @T AND c.CardType = @CardType
 						  WHERE u.SchoolId = @S AND u.RoleId = 0 AND u.IsActive = 1 ORDER BY u.LastName, u.FirstName",
-						new Dictionary<string, object> { { "S", schoolId }, { "C", classroomId }, { "T", termId } })).ToList();
+						new Dictionary<string, object> { { "S", schoolId }, { "C", classroomId }, { "T", termId }, { "CardType", type } })).ToList();
 
 					return Ok($"{rows.Count} student(s)", rows.Select(r => new
 					{
-						studentId = r.StudentId, name = r.Name, cardId = r.CardId, status = r.Status ?? "NotBuilt",
+						studentId = r.StudentId, name = r.Name, cardId = r.CardId, cardType = type, status = r.Status ?? "NotBuilt",
 						averageScore = r.AverageScore, classPosition = r.ClassPosition, classSize = r.ClassSize,
 						showPosition = r.ShowPosition ?? false, subjectsGenerated = r.Subjects, subjectsPendingGrading = r.PendingGrading,
 						hasRemark = r.HasRemark
@@ -365,6 +378,7 @@ namespace TechHub.Service.Service
 			public string ClassName { get; set; } = string.Empty;
 			public string TermName { get; set; } = string.Empty;
 			public string? SessionName { get; set; }
+			public string CardType { get; set; } = "Term";
 		}
 
 		private class SubjectResultRow
@@ -388,7 +402,7 @@ namespace TechHub.Service.Service
 		private async Task<CardRow?> LoadCardAsync(Guid cardId, Guid schoolId)
 			=> (await _query.QueryAsync<CardRow>(
 				@"SELECT c.Id, c.SchoolId, c.ClassroomId, c.StudentId, c.SessionId, c.TermId, c.Status, c.ShowPosition, c.ClassPosition, c.ClassSize,
-				         c.AverageScore, c.AttendancePresent, c.AttendanceTotal, c.ClassTeacherRemark, c.HeadTeacherRemark, c.ReviewNote, c.PublishedAt,
+				         c.AverageScore, c.AttendancePresent, c.AttendanceTotal, c.ClassTeacherRemark, c.HeadTeacherRemark, c.ReviewNote, c.PublishedAt, c.CardType,
 				         LTRIM(RTRIM(u.FirstName + ' ' + u.LastName)) AS StudentName, cl.Name AS ClassName, t.Name AS TermName, s.Name AS SessionName
 				  FROM ReportCard c
 				  JOIN Users u ON u.Id = c.StudentId
@@ -514,7 +528,7 @@ namespace TechHub.Service.Service
 						try
 						{
 							changed = await scope.Connection.ExecuteAsync(
-								"UPDATE ReportCard SET ShowPosition=@Show, UpdatedAt=GETUTCDATE() WHERE ClassroomId=@C AND TermId=@T AND Status NOT IN ('PendingApproval','Approved','Published')",
+								"UPDATE ReportCard SET ShowPosition=@Show, UpdatedAt=GETUTCDATE() WHERE ClassroomId=@C AND TermId=@T AND CardType='Term' AND Status NOT IN ('PendingApproval','Approved','Published')",
 								new { Show = show, C = classroomId, T = termId }, scope.Transaction);
 							await scope.CommitAsync();
 						}

@@ -23,6 +23,10 @@ namespace TechhubMS.Controllers
 		private const string Staff = "HeadTeacher,ClassTeacher,Administrator,SuperAdministrator";
 		private const string ClassLevel = "HeadTeacher,ClassTeacher,Administrator,SuperAdministrator";
 		private const string Approvers = "HeadTeacher,Administrator,SuperAdministrator";
+		// Subject scores are specialist knowledge: only a subject teacher knows which quiz/assessment
+		// belongs in their own subject's CA, so they're let in here (scoped to subjects they teach via
+		// GuardSubjectAsync) even though they're excluded from every class-level card endpoint above.
+		private const string SubjectStaff = "HeadTeacher,ClassTeacher,SubjectTeacher,Administrator,SuperAdministrator";
 
 		private readonly IReportCardService _service;
 
@@ -62,43 +66,43 @@ namespace TechhubMS.Controllers
 
 		/// <summary>The quizzes and assessments a teacher can pick for this class and subject (those in the term come first).</summary>
 		[HttpGet("subjects/candidates")]
-		[Authorize(Roles = Staff)]
+		[Authorize(Roles = SubjectStaff)]
 		public async Task<IActionResult> Candidates([FromQuery] Guid classroomId, [FromQuery] Guid subjectId, [FromQuery] Guid termId)
 			=> Map(await _service.GetCandidatesAsync(classroomId, subjectId, termId, User.GetAuthenticatedUserClaims()));
 
 		/// <summary>The saved score items of a subject, with the missed-item rule and each item's effective weight.</summary>
 		[HttpGet("subjects/items")]
-		[Authorize(Roles = Staff)]
+		[Authorize(Roles = SubjectStaff)]
 		public async Task<IActionResult> GetItems([FromQuery] Guid classroomId, [FromQuery] Guid subjectId, [FromQuery] Guid termId)
 			=> Map(await _service.GetItemsAsync(classroomId, subjectId, termId, User.GetAuthenticatedUserClaims()));
 
 		/// <summary>Replaces the subject's score items (weights, attempt rule, exam item) and its missed-item rule (Skip default, or Zero).</summary>
 		[HttpPut("subjects/items")]
-		[Authorize(Roles = Staff)]
+		[Authorize(Roles = SubjectStaff)]
 		public async Task<IActionResult> SaveItems([FromBody] SaveScoreItemsViewModel model)
 			=> Map(await _service.SaveItemsAsync(model, User.GetAuthenticatedUserClaims()));
 
 		/// <summary>Works the scores out from the current attempts without saving anything.</summary>
 		[HttpGet("subjects/preview")]
-		[Authorize(Roles = Staff)]
+		[Authorize(Roles = SubjectStaff)]
 		public async Task<IActionResult> Preview([FromQuery] Guid classroomId, [FromQuery] Guid subjectId, [FromQuery] Guid termId)
 			=> Map(await _service.PreviewAsync(classroomId, subjectId, termId, User.GetAuthenticatedUserClaims()));
 
 		/// <summary>Works the scores out and saves them. Manual scores and hand overrides are kept.</summary>
 		[HttpPost("subjects/generate")]
-		[Authorize(Roles = Staff)]
+		[Authorize(Roles = SubjectStaff)]
 		public async Task<IActionResult> Generate([FromQuery] Guid classroomId, [FromQuery] Guid subjectId, [FromQuery] Guid termId)
 			=> Map(await _service.GenerateAsync(classroomId, subjectId, termId, User.GetAuthenticatedUserClaims()));
 
 		/// <summary>The last generated results with the saved entries (use after a manual score to see what is stored).</summary>
 		[HttpGet("subjects/sheet")]
-		[Authorize(Roles = Staff)]
+		[Authorize(Roles = SubjectStaff)]
 		public async Task<IActionResult> Sheet([FromQuery] Guid classroomId, [FromQuery] Guid subjectId, [FromQuery] Guid termId)
 			=> Map(await _service.GetSheetAsync(classroomId, subjectId, termId, User.GetAuthenticatedUserClaims()));
 
 		/// <summary>Types a student's score for a manual item (or overrides an automatic one). A null score clears it. Generate afterwards to refresh totals.</summary>
 		[HttpPut("subjects/score")]
-		[Authorize(Roles = Staff)]
+		[Authorize(Roles = SubjectStaff)]
 		public async Task<IActionResult> SetScore([FromBody] ManualScoreViewModel model)
 			=> Map(await _service.SetManualScoreAsync(model, User.GetAuthenticatedUserClaims()));
 
@@ -117,11 +121,11 @@ namespace TechhubMS.Controllers
 		public async Task<IActionResult> Job(Guid jobId)
 			=> Map(await _service.GetJobAsync(jobId, User.GetAuthenticatedUserClaims()));
 
-		/// <summary>Every student of the class with their card status, average and position.</summary>
+		/// <summary>Every student of the class with their card status, average and position. cardType: Term (default) | CA.</summary>
 		[HttpGet("cards")]
 		[Authorize(Roles = ClassLevel)]
-		public async Task<IActionResult> Cards([FromQuery] Guid classroomId, [FromQuery] Guid termId)
-			=> Map(await _service.ListCardsAsync(classroomId, termId, User.GetAuthenticatedUserClaims()));
+		public async Task<IActionResult> Cards([FromQuery] Guid classroomId, [FromQuery] Guid termId, [FromQuery] string? cardType)
+			=> Map(await _service.ListCardsAsync(classroomId, termId, cardType, User.GetAuthenticatedUserClaims()));
 
 		[HttpGet("cards/{cardId:guid}")]
 		[Authorize(Roles = ClassLevel)]
@@ -162,11 +166,11 @@ namespace TechhubMS.Controllers
 		public async Task<IActionResult> Reject(Guid cardId, [FromBody] RejectCardViewModel model)
 			=> Map(await _service.RejectCardAsync(cardId, model, User.GetAuthenticatedUserClaims()));
 
-		/// <summary>Makes every approved card of the class and term visible to the student and their parents.</summary>
+		/// <summary>Makes every approved card of the class and term visible to the student and their parents. Body cardType: Term (default) | CA.</summary>
 		[HttpPost("classes/{classroomId:guid}/terms/{termId:guid}/publish")]
 		[Authorize(Roles = Approvers)]
-		public async Task<IActionResult> Publish(Guid classroomId, Guid termId)
-			=> Map(await _service.PublishClassAsync(classroomId, termId, User.GetAuthenticatedUserClaims()));
+		public async Task<IActionResult> Publish(Guid classroomId, Guid termId, [FromBody] PublishClassViewModel? model)
+			=> Map(await _service.PublishClassAsync(classroomId, termId, model?.CardType, User.GetAuthenticatedUserClaims()));
 
 		#endregion
 
@@ -178,11 +182,11 @@ namespace TechhubMS.Controllers
 		public async Task<IActionResult> Print(Guid cardId)
 			=> Map(await _service.GetFrozenCardAsync(cardId, User.GetAuthenticatedUserClaims()));
 
-		/// <summary>Approved and published cards of a class for bulk printing, 10 per page by default (max 20).</summary>
+		/// <summary>Approved and published cards of a class for bulk printing, 10 per page by default (max 20). cardType: Term (default) | CA.</summary>
 		[HttpGet("class-print")]
 		[Authorize(Roles = ClassLevel)]
-		public async Task<IActionResult> ClassPrint([FromQuery] Guid classroomId, [FromQuery] Guid termId, [FromQuery] int page = 1, [FromQuery] int pageSize = 10)
-			=> Map(await _service.ClassPrintAsync(classroomId, termId, page, pageSize, User.GetAuthenticatedUserClaims()));
+		public async Task<IActionResult> ClassPrint([FromQuery] Guid classroomId, [FromQuery] Guid termId, [FromQuery] string? cardType, [FromQuery] int page = 1, [FromQuery] int pageSize = 10)
+			=> Map(await _service.ClassPrintAsync(classroomId, termId, cardType, page, pageSize, User.GetAuthenticatedUserClaims()));
 
 		/// <summary>The signed-in student's published report cards, newest term first.</summary>
 		[HttpGet("mine")]

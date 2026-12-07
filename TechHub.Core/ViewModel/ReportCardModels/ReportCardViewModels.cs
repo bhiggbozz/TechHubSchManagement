@@ -46,6 +46,17 @@ namespace TechHub.Core.ViewModel.ReportCardModels
 		[StringLength(1000)]
 		public string? DefaultAdditionalInfo { get; set; }
 
+		/// <summary>Turns on the separate, scores-only Continuous Assessment report card for this school.</summary>
+		public bool CaEnabled { get; set; }
+
+		/// <summary>Frontend template key for the CA card. Independent of the term card's TemplateKey.</summary>
+		[StringLength(50)]
+		public string? CaTemplateKey { get; set; }
+
+		/// <summary>Frontend template options for the CA card (colours, black-and-white...) as a JSON string.</summary>
+		[StringLength(4000)]
+		public string? CaTemplateOptions { get; set; }
+
 		public List<GradeBandInput>? GradeBands { get; set; }
 
 		/// <summary>The behaviour items shown on every card (max 30). Null keeps the current list.</summary>
@@ -104,6 +115,15 @@ namespace TechHub.Core.ViewModel.ReportCardModels
 	{
 		public Guid ClassroomId { get; set; }
 		public Guid TermId { get; set; }
+
+		/// <summary>Term (default) | CA.</summary>
+		public string? CardType { get; set; }
+	}
+
+	public class PublishClassViewModel
+	{
+		/// <summary>Term (default) | CA.</summary>
+		public string? CardType { get; set; }
 	}
 
 	public class BehaviourRatingInput

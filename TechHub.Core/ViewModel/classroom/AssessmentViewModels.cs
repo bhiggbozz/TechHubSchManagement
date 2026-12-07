@@ -183,6 +183,12 @@ public class AssessmentAnswerResultDto
 	public string? TypedAnswer { get; set; }
 	public string? TeacherFeedback { get; set; }
 	public bool IsSkipped { get; set; }
+	public string? QuestionTitle { get; set; }
+	public string? QuestionText { get; set; }
+	public string? SelectedOptionText { get; set; }
+	public string? SelectedOptionLabel { get; set; }
+	public string? CorrectOptionText { get; set; }
+	public string? CorrectOptionLabel { get; set; }
 }
 
 public class AssignedAssessmentItemDto
@@ -240,7 +246,8 @@ public class PendingAssessmentGradingDto
 	public Guid AssessmentId { get; set; }
 	public string AssessmentCode { get; set; }
 	public string AssessmentTitle { get; set; }
-	public string StudentName { get; set; }
+	public Guid StudentId { get; set; }
+	public string StudentLabel { get; set; }
 	public Guid QuestionId { get; set; }
 	public string QuestionTitle { get; set; }
 	public string QuestionText { get; set; }

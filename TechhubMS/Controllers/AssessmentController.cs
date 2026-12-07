@@ -198,6 +198,19 @@ public class AssessmentController : ControllerBase
 		return MapResponse(result);
 	}
 
+	// One-off fix for scanned questions mistagged MultipleChoice with zero
+	// options (see GetPendingGrading) — downgrades them to ShortAnswer and
+	// backfills already-submitted answers so they stop being silently hidden
+	// from the grading queue. Admin/SuperAdmin only; safe to call more than once.
+	[HttpPost("grading/remediate-objective-without-options")]
+	[Authorize]
+	public async Task<IActionResult> RemediateMistaggedObjectiveQuestions()
+	{
+		var claims = GetUserClaims();
+		var result = await _assessmentService.RemediateMistaggedObjectiveQuestions(claims);
+		return MapResponse(result);
+	}
+
 	[HttpPost("grading/{answerId}/grade")]
 	[Authorize]
 	public async Task<IActionResult> GradeAnswer(Guid answerId, [FromBody] GradeAssessmentAnswerViewModel model)

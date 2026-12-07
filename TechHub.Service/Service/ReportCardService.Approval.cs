@@ -77,32 +77,35 @@ namespace TechHub.Service.Service
 			var school = (await _query.QueryAsync<SchoolInfoRow>(
 				"SELECT SchoolName, LogoUrl, Address FROM School WHERE Id=@S",
 				new Dictionary<string, object> { { "S", schoolId } })).FirstOrDefault() ?? new SchoolInfoRow();
-			var previousTermBehaviour = await LoadPreviousTermBehaviourAsync(card.StudentId, schoolId, card.Id, card.TermId);
+			var isCa = card.CardType == "CA";
+			var previousTermBehaviour = isCa ? null : await LoadPreviousTermBehaviourAsync(card.StudentId, schoolId, card.Id, card.TermId);
 
 			return new
 			{
-				cardId = card.Id, status = card.Status, reviewNote = card.ReviewNote,
+				cardId = card.Id, cardType = card.CardType, status = card.Status, reviewNote = card.ReviewNote,
 				previousTermBehaviour,
 				school = new { name = school.SchoolName, logoUrl = school.LogoUrl, address = school.Address },
-				templateKey = settings.Settings.TemplateKey, templateOptions = settings.Settings.TemplateOptions,
+				templateKey = isCa ? settings.Settings.CaTemplateKey : settings.Settings.TemplateKey,
+				templateOptions = isCa ? settings.Settings.CaTemplateOptions : settings.Settings.TemplateOptions,
 				additionalInfo = settings.Settings.DefaultAdditionalInfo,
 				studentId = card.StudentId, studentName = card.StudentName,
 				classroomId = card.ClassroomId, className = card.ClassName, termId = card.TermId, termName = card.TermName, sessionName = card.SessionName,
 				averageScore = card.AverageScore,
 				classPosition = card.ClassPosition, classSize = card.ClassSize, showPosition = card.ShowPosition,
 				attendance = new { present = card.AttendancePresent, total = card.AttendanceTotal },
-				classTeacherRemark = card.ClassTeacherRemark, headTeacherRemark = card.HeadTeacherRemark,
+				classTeacherRemark = isCa ? null : card.ClassTeacherRemark, headTeacherRemark = isCa ? null : card.HeadTeacherRemark,
 				ratingMax = settings.Settings.RatingMax,
 				gradeBands = settings.Bands.Select(b => new { grade = b.Grade, minScore = b.MinScore, maxScore = b.MaxScore, meaning = b.Meaning }),
 				subjects = subjects.Select(s => new
 				{
-					subject = s.SubjectName, caMarks = s.CaMarks, examMarks = s.ExamMarks, total = s.TotalMarks, grade = s.Grade,
+					subject = s.SubjectName, caMarks = s.CaMarks,
+					examMarks = isCa ? 0m : s.ExamMarks, total = isCa ? s.CaMarks : s.TotalMarks, grade = isCa ? null : s.Grade,
 					examMissed = s.ExamMissed, hasPendingGrading = s.HasPending
 				}),
-				behaviour = settings.Behaviour.Select(name =>
+				behaviour = isCa ? Enumerable.Empty<object>() : settings.Behaviour.Select(name =>
 				{
 					saved.TryGetValue(name, out var b);
-					return new { item = name, rating = b?.Rating, comment = b?.Comment };
+					return (object)new { item = name, rating = b?.Rating, comment = b?.Comment };
 				})
 			};
 		}
@@ -124,7 +127,7 @@ namespace TechHub.Service.Service
 
 					if (card.Status != "Draft")
 						return Fail(ResponseCode.Conflict, "Only a draft report card can be sent for approval");
-					if (string.IsNullOrWhiteSpace(card.ClassTeacherRemark))
+					if (card.CardType != "CA" && string.IsNullOrWhiteSpace(card.ClassTeacherRemark))
 						return Fail(ResponseCode.BadRequest, "Write the class teacher's remark before sending the report card for approval");
 
 					var counts = (await _query.QueryAsync<SubmitCheckRow>(
@@ -246,7 +249,7 @@ namespace TechHub.Service.Service
 			}
 		}
 
-		public async Task<BaseResponse> PublishClassAsync(Guid classroomId, Guid termId, AuthenticatedUserClaims claims)
+		public async Task<BaseResponse> PublishClassAsync(Guid classroomId, Guid termId, string? cardType, AuthenticatedUserClaims claims)
 		{
 			using (LogContext.PushProperty("RequestedBy", claims?.UserId))
 			{
@@ -254,21 +257,22 @@ namespace TechHub.Service.Service
 				{
 					var (fail, userId, schoolId, _) = await GuardApproverAsync(claims);
 					if (fail != null) return fail;
+					var type = NormalizeCardType(cardType);
 					var exists = (await _query.QueryAsync<int>(
 						"SELECT COUNT(*) FROM Classroom WHERE Id=@C AND SchoolId=@S AND IsActive=1",
 						new Dictionary<string, object> { { "C", classroomId }, { "S", schoolId } })).FirstOrDefault();
 					if (exists == 0) return Fail(ResponseCode.NotFound, "Class not found");
 
 					var changed = await UpdateStatusAsync(
-						"UPDATE ReportCard SET Status='Published', PublishedAt=GETUTCDATE(), PublishedBy=@UserId, UpdatedAt=GETUTCDATE() WHERE ClassroomId=@C AND TermId=@T AND SchoolId=@S AND Status='Approved'",
-						new { UserId = userId, C = classroomId, T = termId, S = schoolId });
+						"UPDATE ReportCard SET Status='Published', PublishedAt=GETUTCDATE(), PublishedBy=@UserId, UpdatedAt=GETUTCDATE() WHERE ClassroomId=@C AND TermId=@T AND SchoolId=@S AND CardType=@CardType AND Status='Approved'",
+						new { UserId = userId, C = classroomId, T = termId, S = schoolId, CardType = type });
 					var waiting = (await _query.QueryAsync<int>(
-						"SELECT COUNT(*) FROM ReportCard WHERE ClassroomId=@C AND TermId=@T AND SchoolId=@S AND Status IN ('Draft','PendingApproval')",
-						new Dictionary<string, object> { { "C", classroomId }, { "T", termId }, { "S", schoolId } })).FirstOrDefault();
+						"SELECT COUNT(*) FROM ReportCard WHERE ClassroomId=@C AND TermId=@T AND SchoolId=@S AND CardType=@CardType AND Status IN ('Draft','PendingApproval')",
+						new Dictionary<string, object> { { "C", classroomId }, { "T", termId }, { "S", schoolId }, { "CardType", type } })).FirstOrDefault();
 
-					_logger.Information("ReportCard: {Count} card(s) published for class {ClassroomId}, term {TermId} by {UserId}", changed, classroomId, termId, userId);
+					_logger.Information("ReportCard: {Count} {CardType} card(s) published for class {ClassroomId}, term {TermId} by {UserId}", changed, type, classroomId, termId, userId);
 					return Ok(changed == 0 ? "No approved report cards were waiting to be published" : $"{changed} report card(s) published",
-						new { classroomId, termId, published = changed, stillNotApproved = waiting });
+						new { classroomId, termId, cardType = type, published = changed, stillNotApproved = waiting });
 				}
 				catch (Exception ex)
 				{
@@ -331,6 +335,7 @@ namespace TechHub.Service.Service
 			public string TermName { get; set; } = string.Empty;
 			public string? SchoolName { get; set; }
 			public string? ApprovedByName { get; set; }
+			public string CardType { get; set; } = "Term";
 		}
 
 		private class FamilyCardRow
@@ -342,6 +347,7 @@ namespace TechHub.Service.Service
 			public string ClassName { get; set; } = string.Empty;
 			public decimal? AverageScore { get; set; }
 			public DateTime? PublishedAt { get; set; }
+			public string CardType { get; set; } = "Term";
 		}
 
 		/// <summary>The saved snapshot flattened with its live status/dates. Minus reviewNote (not for printing); plus verificationToken and approvedByName for the QR code. Position is removed unless the class teacher chose to show it.</summary>
@@ -381,7 +387,7 @@ namespace TechHub.Service.Service
 
 		private async Task<List<FamilyCardRow>> PublishedCardsOfAsync(Guid studentId, Guid schoolId)
 			=> (await _query.QueryAsync<FamilyCardRow>(
-				@"SELECT c.Id AS CardId, c.TermId, t.Name AS TermName, s.Name AS SessionName, cl.Name AS ClassName, c.AverageScore, c.PublishedAt
+				@"SELECT c.Id AS CardId, c.TermId, t.Name AS TermName, s.Name AS SessionName, cl.Name AS ClassName, c.AverageScore, c.PublishedAt, c.CardType
 				  FROM ReportCard c
 				  JOIN AcademicTerm t ON t.Id = c.TermId
 				  JOIN Classroom cl ON cl.Id = c.ClassroomId
@@ -391,7 +397,7 @@ namespace TechHub.Service.Service
 
 		private static object FamilyList(List<FamilyCardRow> rows) => rows.Select(r => new
 		{
-			cardId = r.CardId, termId = r.TermId, termName = r.TermName, sessionName = r.SessionName, className = r.ClassName,
+			cardId = r.CardId, cardType = r.CardType, termId = r.TermId, termName = r.TermName, sessionName = r.SessionName, className = r.ClassName,
 			status = "Published", averageScore = r.AverageScore,
 			publishedAt = r.PublishedAt.HasValue ? DateTime.SpecifyKind(r.PublishedAt.Value, DateTimeKind.Utc) : (DateTime?)null
 		});
@@ -478,7 +484,7 @@ namespace TechHub.Service.Service
 			}
 		}
 
-		public async Task<BaseResponse> ClassPrintAsync(Guid classroomId, Guid termId, int page, int pageSize, AuthenticatedUserClaims claims)
+		public async Task<BaseResponse> ClassPrintAsync(Guid classroomId, Guid termId, string? cardType, int page, int pageSize, AuthenticatedUserClaims claims)
 		{
 			using (LogContext.PushProperty("RequestedBy", claims?.UserId))
 			{
@@ -486,12 +492,13 @@ namespace TechHub.Service.Service
 				{
 					var (fail, _, schoolId) = await GuardClassAsync(claims, classroomId);
 					if (fail != null) return fail;
+					var type = NormalizeCardType(cardType);
 					page = Math.Max(1, page);
 					pageSize = Math.Clamp(pageSize <= 0 ? 10 : pageSize, 1, 20);
 
-					var p = new Dictionary<string, object> { { "C", classroomId }, { "T", termId }, { "S", schoolId }, { "Skip", (page - 1) * pageSize }, { "Take", pageSize } };
+					var p = new Dictionary<string, object> { { "C", classroomId }, { "T", termId }, { "S", schoolId }, { "CardType", type }, { "Skip", (page - 1) * pageSize }, { "Take", pageSize } };
 					var total = (await _query.QueryAsync<int>(
-						"SELECT COUNT(*) FROM ReportCard WHERE ClassroomId=@C AND TermId=@T AND SchoolId=@S AND Status IN ('Approved','Published') AND SnapshotJson IS NOT NULL", p)).FirstOrDefault();
+						"SELECT COUNT(*) FROM ReportCard WHERE ClassroomId=@C AND TermId=@T AND SchoolId=@S AND CardType=@CardType AND Status IN ('Approved','Published') AND SnapshotJson IS NOT NULL", p)).FirstOrDefault();
 					var meta = (await _query.QueryAsync<ClassPrintMetaRow>(
 						@"SELECT cl.Name AS ClassName, t.Name AS TermName, se.Name AS SessionName
 						  FROM Classroom cl CROSS JOIN AcademicTerm t LEFT JOIN AcademicSession se ON se.Id = t.SessionId
@@ -500,12 +507,12 @@ namespace TechHub.Service.Service
 						@"SELECT c.Id, c.StudentId, c.ClassroomId, c.TermId, c.Status, c.ShowPosition, c.SnapshotJson, c.PublishedAt, c.ApprovedAt, c.VerificationToken,
 						         LTRIM(RTRIM(au.FirstName + ' ' + au.LastName)) AS ApprovedByName
 						  FROM ReportCard c JOIN Users u ON u.Id = c.StudentId LEFT JOIN Users au ON au.Id = c.ApprovedBy
-						  WHERE c.ClassroomId=@C AND c.TermId=@T AND c.SchoolId=@S AND c.Status IN ('Approved','Published') AND c.SnapshotJson IS NOT NULL
+						  WHERE c.ClassroomId=@C AND c.TermId=@T AND c.SchoolId=@S AND c.CardType=@CardType AND c.Status IN ('Approved','Published') AND c.SnapshotJson IS NOT NULL
 						  ORDER BY u.LastName, u.FirstName OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY", p)).ToList();
 
 					return Ok($"{rows.Count} of {total} report card(s)", new
 					{
-						classroomId, className = meta?.ClassName, termName = meta?.TermName, sessionName = meta?.SessionName,
+						classroomId, cardType = type, className = meta?.ClassName, termName = meta?.TermName, sessionName = meta?.SessionName,
 						page, pageSize, total, totalPages = (int)Math.Ceiling(total / (double)pageSize),
 						cards = rows.Select(FrozenPayload)
 					});
@@ -528,7 +535,7 @@ namespace TechHub.Service.Service
 					return Ok("Report card verification", new { valid = false, message = genericMessage });
 
 				var row = (await _query.QueryAsync<VerifyRow>(
-					@"SELECT c.Id, c.Status, c.VerificationToken, c.ApprovedAt,
+					@"SELECT c.Id, c.Status, c.VerificationToken, c.ApprovedAt, c.CardType,
 					         LTRIM(RTRIM(su.FirstName + ' ' + su.LastName)) AS StudentName, cl.Name AS ClassName, t.Name AS TermName,
 					         sc.SchoolName, LTRIM(RTRIM(au.FirstName + ' ' + au.LastName)) AS ApprovedByName
 					  FROM ReportCard c
@@ -548,7 +555,7 @@ namespace TechHub.Service.Service
 
 				return Ok("Report card verification", new
 				{
-					valid = true, studentName = row.StudentName, className = row.ClassName, termName = row.TermName,
+					valid = true, cardType = row.CardType, studentName = row.StudentName, className = row.ClassName, termName = row.TermName,
 					schoolName = row.SchoolName, status = row.Status, approvedByName = row.ApprovedByName,
 					approvedAt = row.ApprovedAt.HasValue ? DateTime.SpecifyKind(row.ApprovedAt.Value, DateTimeKind.Utc) : (DateTime?)null
 				});

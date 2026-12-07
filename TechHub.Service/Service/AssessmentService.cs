@@ -1596,7 +1596,7 @@ public class AssessmentService : IAssessmentService
                 conn.Open();
 
                 var attemptSql = "SELECT " +
-                    "at2.Id, at2.AttemptNumber, at2.IsOfficial, at2.Status, " +
+                    "at2.Id, at2.AssessmentId, at2.AttemptNumber, at2.IsOfficial, at2.Status, " +
                     "at2.AutoMarksObtained, at2.ManualMarksObtained, at2.TotalMarks, " +
                     "at2.FinalScorePercent, at2.IsPassed, at2.SubmittedAt, " +
                     "a.Code AS AssessmentCode, a.Title " +
@@ -1629,12 +1629,27 @@ public class AssessmentService : IAssessmentService
                 var answers = new List<AssessmentAnswerResultDto>();
                 if (showCorrectAnswers)
                 {
-                    var answerSql = "SELECT QuestionId, QuestionType, MaxMarks, " +
-                        "ISNULL(AutoMarksObtained, 0) + ISNULL(ManualMarksObtained, 0) AS MarksObtained, " +
-                        "IsCorrect, TypedAnswer, TeacherFeedback, IsSkipped " +
-                        "FROM AssessmentAttemptAnswer " +
-                        "WHERE AttemptId = @AttemptId " +
-                        "ORDER BY CreationDate ASC";
+                    // Option text is only populated for MCQ/TrueFalse questions (the only
+                    // types with rows in QuestionOptions) — other types resolve to null,
+                    // which the frontend already handles via TypedAnswer.
+                    var answerSql = @"
+                        SELECT
+                            aaa.QuestionId, aaa.QuestionType, aaa.MaxMarks,
+                            ISNULL(aaa.AutoMarksObtained, 0) + ISNULL(aaa.ManualMarksObtained, 0) AS MarksObtained,
+                            aaa.IsCorrect, aaa.TypedAnswer, aaa.TeacherFeedback, aaa.IsSkipped,
+                            q.Title AS QuestionTitle, q.TextContent AS QuestionText,
+                            so.OptionText AS SelectedOptionText, so.OptionLabel AS SelectedOptionLabel,
+                            co.OptionText AS CorrectOptionText, co.OptionLabel AS CorrectOptionLabel
+                        FROM AssessmentAttemptAnswer aaa
+                        JOIN Questions q ON q.Id = aaa.QuestionId
+                        LEFT JOIN QuestionOptions so ON so.Id = aaa.SelectedOptionId
+                        OUTER APPLY (
+                            SELECT TOP 1 OptionText, OptionLabel
+                            FROM QuestionOptions
+                            WHERE QuestionId = aaa.QuestionId AND IsCorrect = 1
+                        ) co
+                        WHERE aaa.AttemptId = @AttemptId
+                        ORDER BY aaa.CreationDate ASC";
 
                     var answerRows = await conn.QueryAsync<AssessmentAnswerResultDto>(
                         answerSql, new { AttemptId = attemptId });
@@ -2007,36 +2022,57 @@ public class AssessmentService : IAssessmentService
                 using var conn = new SqlConnection(_connString);
                 conn.Open();
 
+                // Blind grading: the real student name is never selected or sent on this
+                // endpoint. StudentLabel ("Student 3") is computed server-side, ranked by
+                // each student's earliest attempt start within the assessment so the label
+                // stays stable as later students submit (a newcomer is always appended at
+                // the end rather than renumbering anyone already graded).
                 var sql = @"
+                    WITH Answers AS (
+                        SELECT
+                            aaa.Id AS AnswerId,
+                            aaa.AttemptId,
+                            a.Id AS AssessmentId,
+                            a.Code AS AssessmentCode,
+                            a.Title AS AssessmentTitle,
+                            att.StudentId,
+                            aaa.QuestionId,
+                            q.Title AS QuestionTitle,
+                            q.TextContent AS QuestionText,
+                            aaa.QuestionType,
+                            aaa.MaxMarks,
+                            aaa.TypedAnswer,
+                            aaa.BoardSessionId,
+                            aaa.AudioUrl,
+                            aaa.IsSkipped,
+                            att.Status AS AttemptStatus,
+                            aaa.CreationDate,
+                            MIN(att.StartedAt) OVER (PARTITION BY a.Id, att.StudentId) AS StudentFirstStarted
+                        FROM AssessmentAttemptAnswer aaa
+                        JOIN AssessmentAttempt att ON att.Id = aaa.AttemptId
+                        JOIN Assessments a ON a.Id = att.AssessmentId
+                        JOIN Questions q ON q.Id = aaa.QuestionId
+                        WHERE a.CreatedByUserId = @TeacherId
+                          AND a.SchoolId = @SchoolId
+                          AND aaa.ManualMarksObtained IS NULL
+                          AND (
+                                aaa.QuestionType IN @ManualTypes
+                                -- A typed answer with no selected option was never auto-gradable,
+                                -- regardless of what QuestionType got stored on the question
+                                -- (e.g. a scanned question mistagged MultipleChoice with no options).
+                                OR (aaa.SelectedOptionId IS NULL AND aaa.TypedAnswer IS NOT NULL AND aaa.TypedAnswer != '')
+                              )
+                          AND aaa.IsSkipped = 0
+                          AND att.Status IN ('Submitted', 'PartiallyGraded')
+                    )
                     SELECT
-                        aaa.Id AS AnswerId,
-                        aaa.AttemptId,
-                        a.Id AS AssessmentId,
-                        a.Code AS AssessmentCode,
-                        a.Title AS AssessmentTitle,
-                        u.FirstName + ' ' + u.LastName AS StudentName,
-                        aaa.QuestionId,
-                        q.Title AS QuestionTitle,
-                        q.TextContent AS QuestionText,
-                        aaa.QuestionType,
-                        aaa.MaxMarks,
-                        aaa.TypedAnswer,
-                        aaa.BoardSessionId,
-                        aaa.AudioUrl,
-                        aaa.IsSkipped,
-                        att.Status AS AttemptStatus
-                    FROM AssessmentAttemptAnswer aaa
-                    JOIN AssessmentAttempt att ON att.Id = aaa.AttemptId
-                    JOIN Assessments a ON a.Id = att.AssessmentId
-                    JOIN Users u ON u.Id = att.StudentId
-                    JOIN Questions q ON q.Id = aaa.QuestionId
-                    WHERE a.CreatedByUserId = @TeacherId
-                      AND a.SchoolId = @SchoolId
-                      AND aaa.ManualMarksObtained IS NULL
-                      AND aaa.QuestionType IN @ManualTypes
-                      AND aaa.IsSkipped = 0
-                      AND att.Status IN ('Submitted', 'PartiallyGraded')
-                    ORDER BY aaa.CreationDate DESC";
+                        AnswerId, AttemptId, AssessmentId, AssessmentCode, AssessmentTitle,
+                        StudentId,
+                        'Student ' + CAST(DENSE_RANK() OVER (PARTITION BY AssessmentId ORDER BY StudentFirstStarted, StudentId) AS VARCHAR(10)) AS StudentLabel,
+                        QuestionId, QuestionTitle, QuestionText, QuestionType, MaxMarks,
+                        TypedAnswer, BoardSessionId, AudioUrl, IsSkipped, AttemptStatus
+                    FROM Answers
+                    ORDER BY CreationDate DESC";
 
                 var rows = (await conn.QueryAsync<PendingAssessmentGradingDto>(sql,
                     new { TeacherId = teacherId, SchoolId = schoolId, ManualTypes = manualTypes })).ToList();
@@ -2073,6 +2109,87 @@ public class AssessmentService : IAssessmentService
             {
                 _logger.Error(ex, "Error fetching pending assessment grading");
                 return Bad("An error occurred while fetching pending grading", ResponseCode.ErrorOccured);
+            }
+        }
+    }
+
+    // One-off remediation for questions the AI scan pipeline mistagged as
+    // MultipleChoice (QuestionType=1) when the source had no lettered options
+    // — those saved with zero QuestionOptions rows, so any student answer is
+    // necessarily free text, yet pre-existing AssessmentAttemptAnswer /
+    // QuizAttemptAnswer rows still carry QuestionType=1, which used to hide
+    // them from the manual-grading queue entirely. Downgrades the Questions
+    // row to ShortAnswer and backfills already-submitted answers so they read
+    // correctly, re-grading is unaffected since GetPendingGrading no longer
+    // depends solely on the stored QuestionType. Scoped to the caller's school;
+    // Admin/SuperAdmin only. Safe to re-run — only ever touches rows that still
+    // show QuestionType=1 with no options.
+    public async Task<BaseResponse> RemediateMistaggedObjectiveQuestions(AuthenticatedUserClaims claims)
+    {
+        using (LogContext.PushProperty("RequestedBy", claims.UserId))
+        {
+            try
+            {
+                if (!IsAdminRole(claims.Role))
+                    return Bad("Only an Administrator or SuperAdministrator can run this", ResponseCode.Forbidden);
+                if (!Guid.TryParse(claims.SchoolId, out var schoolId))
+                    return Bad("Invalid authentication", ResponseCode.Unauthorized);
+
+                using var conn = new SqlConnection(_connString);
+                await conn.OpenAsync();
+
+                var affectedIds = (await conn.QueryAsync<Guid>(@"
+                    SELECT q.Id
+                    FROM Questions q
+                    WHERE q.SchoolId = @SchoolId
+                      AND q.QuestionType = 1
+                      AND q.IsDeleted = 0
+                      AND NOT EXISTS (
+                        SELECT 1 FROM QuestionOptions qo
+                        WHERE qo.QuestionId = q.Id AND qo.IsDeleted = 0 AND qo.IsActive = 1
+                      )",
+                    new { SchoolId = schoolId })).ToList();
+
+                if (!affectedIds.Any())
+                    return Ok("Nothing to remediate — no mistagged questions found", new
+                    {
+                        QuestionsFixed = 0,
+                        AssessmentAnswersFixed = 0,
+                        QuizAnswersFixed = 0
+                    });
+
+                var questionsFixed = await conn.ExecuteAsync(
+                    "UPDATE Questions SET QuestionType = 2, ModifiedDate = @Now WHERE Id IN @Ids",
+                    new { Ids = affectedIds, Now = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss") });
+
+                var assessmentAnswersFixed = await conn.ExecuteAsync(@"
+                    UPDATE AssessmentAttemptAnswer
+                    SET QuestionType = 2
+                    WHERE QuestionId IN @Ids AND QuestionType = 1 AND SelectedOptionId IS NULL",
+                    new { Ids = affectedIds });
+
+                var quizAnswersFixed = await conn.ExecuteAsync(@"
+                    UPDATE QuizAttemptAnswer
+                    SET QuestionType = 2
+                    WHERE QuestionId IN @Ids AND QuestionType = 1 AND SelectedOptionId IS NULL",
+                    new { Ids = affectedIds });
+
+                _logger.Information(
+                    "Remediated mistagged objective questions - SchoolId: {SchoolId}, " +
+                    "Questions: {Questions}, AssessmentAnswers: {AssessmentAnswers}, QuizAnswers: {QuizAnswers}",
+                    schoolId, questionsFixed, assessmentAnswersFixed, quizAnswersFixed);
+
+                return Ok("Remediation complete", new
+                {
+                    QuestionsFixed = questionsFixed,
+                    AssessmentAnswersFixed = assessmentAnswersFixed,
+                    QuizAnswersFixed = quizAnswersFixed
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Error remediating mistagged objective questions");
+                return Bad("An error occurred during remediation", ResponseCode.ErrorOccured);
             }
         }
     }
@@ -2135,7 +2252,10 @@ public class AssessmentService : IAssessmentService
                     FROM AssessmentAttemptAnswer
                     WHERE AttemptId = @AttemptId
                       AND ManualMarksObtained IS NULL
-                      AND QuestionType IN (2, 3, 5, 6, 7, 8)
+                      AND (
+                            QuestionType IN (2, 3, 5, 6, 7, 8)
+                            OR (SelectedOptionId IS NULL AND TypedAnswer IS NOT NULL AND TypedAnswer != '')
+                          )
                       AND IsSkipped = 0";
 
                 var pendingCount = await conn.QueryFirstOrDefaultAsync<int>(pendingSql,

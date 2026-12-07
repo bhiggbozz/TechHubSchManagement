@@ -27,6 +27,7 @@ public interface IAssessmentService
 	Task<BaseResponse> GetTeacherAssessments(AuthenticatedUserClaims claims);
 	Task<BaseResponse> GetAssessmentAssignments(Guid assessmentId, AuthenticatedUserClaims claims);
 	Task<BaseResponse> GetPendingGrading(AuthenticatedUserClaims claims);
+	Task<BaseResponse> RemediateMistaggedObjectiveQuestions(AuthenticatedUserClaims claims);
 	Task<BaseResponse> GradeAnswer(Guid answerId, GradeAssessmentAnswerViewModel model, AuthenticatedUserClaims claims);
 	Task<BaseResponse> GetClassroomAssessmentPerformance(Guid classroomId, AuthenticatedUserClaims claims);
 	Task<BaseResponse> GetAssessmentAnalytics(Guid assessmentId, AuthenticatedUserClaims claims);
